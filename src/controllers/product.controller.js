@@ -5,6 +5,7 @@ const orm = require("../database/orm");
 const { resolveOwnedStore } = require("../utils/vendorStore.util");
 const listingApproval = require("../services/listingApproval.service");
 const variants = require("../services/variant.service");
+const ratings = require("../services/rating.service");
 const badges = require("../services/badge.service");
 
 const { dealView } = require("../utils/pricing.util");
@@ -146,6 +147,7 @@ exports.getAllProducts = async (req, res) => {
     }
 
     const products = (await cursor).map(plain);
+    await ratings.attach(products);
     const total = await Product.countDocuments(query);
 
     return res.status(200).json({
@@ -173,6 +175,7 @@ exports.getVendorProducts = async (req, res) => {
       .populate("category", "name")
       .populate("store", "storeName slug isPrimary")).map(plain);
     await variants.attach(products);
+    await ratings.attach(products);
 
     return res.status(200).json({ count: products.length, products });
   } catch (error) {
@@ -386,6 +389,7 @@ exports.getProductById = async (req, res) => {
     const body = plain(product);
     if (!canSeeHidden) delete body.costPrice;
     await variants.attach(body);
+    await ratings.attach(body);
     body.sellerBadges = await badges.forSeller(vendorId);
     return res.status(200).json({ product: body });
   } catch (error) {
@@ -412,6 +416,7 @@ exports.getProductBySlug = async (req, res) => {
 
     const body = plain(product);
     await variants.attach(body);
+    await ratings.attach(body);
     body.sellerBadges = await badges.forSeller(String(product.vendor?._id || product.vendor || ""));
     return res.status(200).json({ product: body });
   } catch (error) {
@@ -460,6 +465,7 @@ exports.getRecommendations = async (req, res) => {
     }
     // `recommendations` kept for older clients.
     picks = picks.map(plain);
+    await ratings.attach(picks);
     return res.status(200).json({ products: picks, recommendations: picks, personalized });
   } catch (error) {
     console.error("Recommendations failed:", error);
@@ -530,6 +536,7 @@ exports.getDeals = async (req, res) => {
       .sort({ dealEndsAt: 1 })
       .limit(100);
     const products = rows.map(plain).filter((p) => p.deal);
+    await ratings.attach(products);
     return res.status(200).json({
       live: products.filter((p) => p.deal.live),
       upcoming: products.filter((p) => !p.deal.live),
