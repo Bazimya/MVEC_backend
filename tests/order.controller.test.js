@@ -429,7 +429,7 @@ describe("Order Controller Unit Tests", () => {
 
   describe("updateVendorOrderStatus()", () => {
     it("moves a paid order forward and records when it shipped", async () => {
-      const { vendorId, order } = statusOrder();
+      const { vendorId, order } = statusOrder({ orderStatus: "READY_FOR_SHIPMENT", acceptedAt: new Date(), preparedAt: new Date(), packagedAt: new Date() });
       const original = Order.findById;
       Order.findById = async () => order;
       try {
@@ -480,22 +480,22 @@ describe("Order Controller Unit Tests", () => {
   });
 
   describe("updateOrderStatus()", () => {
-    it("lets an admin move an order forward but never to DELIVERED or COMPLETED", async () => {
+    it("never lets an admin take the seller's steps (Ikiguzi uses the audited intervention)", async () => {
       const original = Order.findById;
       try {
-        let { order } = statusOrder({ orderStatus: "PROCESSING" });
+        const { order } = statusOrder({ orderStatus: "PROCESSING" });
         Order.findById = async () => order;
-        let r = createMockReqRes({ user: { id: "admin", role: "super_admin" }, params: { id: order._id.toString() }, body: { status: "shipped" } });
-        await orderController.updateOrderStatus(r.req, r.res);
-        assert.equal(r.res.statusCode, 200);
-        assert.equal(order.orderStatus, "SHIPPED");
-
-        for (const status of ["DELIVERED", "COMPLETED", "NOT_A_STATUS"]) {
-          ({ order } = statusOrder({ orderStatus: "SHIPPED" }));
-          r = createMockReqRes({ user: { id: "admin", role: "super_admin" }, params: { id: order._id.toString() }, body: { status } });
+        for (const status of ["shipped", "PREPARED", "DELIVERED"]) {
+          const r = createMockReqRes({ user: { id: "admin", role: "super_admin" }, params: { id: order._id.toString() }, body: { status } });
           await orderController.updateOrderStatus(r.req, r.res);
-          assert.equal(r.res.statusCode, 400, status);
+          assert.equal(r.res.statusCode, 403, status);
         }
+        assert.equal(order.orderStatus, "PROCESSING");
+        assert.equal(order.saved, 0);
+        // The vendor route refuses an admin too.
+        const v = createMockReqRes({ user: { id: "admin", role: "super_admin" }, body: { orderId: order._id.toString(), status: "SHIPPED" } });
+        await orderController.updateVendorOrderStatus(v.req, v.res);
+        assert.equal(v.res.statusCode, 403);
       } finally {
         Order.findById = original;
       }

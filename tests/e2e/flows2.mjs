@@ -82,9 +82,10 @@ export async function runMoreFlows(base, { adminEmail, adminPassword }) {
   rec("stock restored after cancel", await V.call("GET", "/products/vendor/me"), (d) => ({ lamp: d?.products?.find((p) => p.name === "Desk Lamp")?.stockQuantity }));
   const o2 = await order("order to deliver", [{ productId: lamp?.id, qty: 2 }]);
   await pay("pay order to deliver", o2, "E2E2-TX-2");
-  const seen = await BUY.call("GET", `/orders/${o2?.id}`);
-  rec("wrong OTP", await ADM.call("PATCH", `/orders/${o2?.id}/deliver`, { deliveryOtp: "000000" }), msg);
-  rec("deliver with OTP", await ADM.call("PATCH", `/orders/${o2?.id}/deliver`, { deliveryOtp: seen.data?.order?.deliveryOtp }), (d) => ({ status: d?.order?.orderStatus, delivered: d?.order?.isDelivered }));
+  for (const status of ["ACCEPTED", "PROCESSING", "PREPARED", "PACKAGED", "READY_FOR_SHIPMENT", "SHIPPED"]) await V.call("PATCH", "/orders/vendor/status", { orderId: o2?.id, status });
+  const seen = await BUY.call("GET", `/orders/${o2?.id}`); // the buyer sees the code once the parcel is on its way
+  rec("wrong OTP", await V.call("PATCH", `/orders/${o2?.id}/deliver`, { deliveryOtp: "000000" }), msg);
+  rec("deliver with OTP", await V.call("PATCH", `/orders/${o2?.id}/deliver`, { deliveryOtp: seen.data?.order?.deliveryOtp }), (d) => ({ status: d?.order?.orderStatus, delivered: d?.order?.isDelivered }));
   rec("vendor balance after delivery", await V.call("GET", "/payouts/balance"), (d) => ({ available: d?.balance?.availableBalance, pending: d?.balance?.pendingBalance }));
   const o3 = await order("order to dispute", [{ productId: bulb?.id, qty: 3 }]);
   await pay("pay order to dispute", o3, "E2E2-TX-3");

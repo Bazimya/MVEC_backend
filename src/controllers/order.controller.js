@@ -4,6 +4,7 @@ const Cart = require("../models/Cart");
 const Product = require("../models/Product");
 const Payment = require("../models/Payment");
 const Settlement = require("../models/Settlement");
+const Delivery = require("../models/Delivery");
 const LedgerEntry = require("../models/LedgerEntry");
 const VendorWallet = require("../models/VendorWallet");
 const payoutController = require("./payout.controller");
@@ -39,6 +40,8 @@ const notifications = require("../services/notification.service");
 const disbursementService = require("../services/disbursement.service");
 const handover = require("../services/handover.service");
 const deliveryService = require("../services/delivery.service");
+const orderEvents = require("../services/orderEvents.service");
+const cfgDelivery = require("../config/delivery");
 
 const sendError = (res, error, fallback = "Something went wrong. Please try again.") => {
   if (error.statusCode) return res.status(error.statusCode).json({ message: error.message });
@@ -114,7 +117,15 @@ exports.getMyOrders = async (req, res) => {
     const orders = await Order.find({ user: req.user.id }).sort({
       createdAt: -1,
     });
-    return res.status(200).json({ orders });
+    const events = await orderEvents.eventsForMany(orders.map((o) => o._id));
+    const body = [];
+    for (const order of orders) {
+      const parcels = (await parcelsOf(order._id)).map(buyerParcel);
+      const plain = asJson(order);
+      if (!buyerCodeVisible(order)) delete plain.deliveryOtp;
+      body.push(await withTimeline(plain, order, "buyer", { events: events[String(order._id)] || [], parcels }));
+    }
+    return res.status(200).json({ orders: body });
   } catch (error) {
     return res.status(500).json({ message: error.message });
   }
@@ -172,29 +183,38 @@ exports.getOrderById = async (req, res) => {
     const isVendor = order.items && order.items.some(
       (item) => item.vendor && item.vendor._id.toString() === req.user.id.toString(),
     );
-    const isAdmin = req.user.role === "super_admin";
+    const isAdmin = ["super_admin", "admin"].includes(req.user.role);
 
     if (!isBuyer && !isVendor && !isAdmin) {
       return res.status(403).json({ message: "Access denied." });
     }
 
+    const events = await orderEvents.eventsFor(order._id);
     if (isBuyer || isAdmin) {
       // How the order was actually paid (gateway + method), e.g. K-Pay SPENN,
       // which the order's own paymentMethod cannot express.
       const paid = await Payment.findOne({ parentOrder: order._id, status: { $in: ["SUCCESS", "REFUNDED"] } }).sort({ createdAt: -1 });
-      const body = typeof order.toJSON === "function" ? order.toJSON() : { ...order };
+      let body = asJson(order);
       body.paidVia = paid ? { gateway: paid.gateway, method: paid.method } : null;
       if (order.shippingMethod === "PICKUP") body.pickupLocations = await pickupLocationsFor(order);
+      const parcels = await parcelsOf(order._id);
+      // Admins never see the buyer's delivery code; buyers see it only once it is theirs to give.
+      if (isAdmin || !buyerCodeVisible(order)) body = withoutCode(body);
+      await withTimeline(body, order, isAdmin ? "admin" : "buyer", { events, parcels: isAdmin ? parcels : parcels.map(buyerParcel) });
+      body.history = await orderEvents.historyFor(events, isAdmin ? "admin" : "buyer");
       return res.status(200).json({ order: body });
     }
 
     // A vendor only sees its own lines, and never the buyer's delivery code:
     // the code is the buyer's proof of receipt and must stay with the buyer.
-    const vendorView = typeof order.toJSON === "function" ? order.toJSON() : { ...order };
-    delete vendorView.deliveryOtp;
+    const vendorView = withoutCode(asJson(order));
     vendorView.items = vendorView.items.filter(
       (item) => item.vendor && String(item.vendor._id || item.vendor) === String(req.user.id),
     );
+    const mineIds = [String(req.vendorId || req.user.id), String(req.user.id)];
+    await withTimeline(vendorView, order, "vendor", { events, parcels: await parcelsOf(order._id, { forVendors: mineIds }) });
+    vendorView.history = await orderEvents.historyFor(events, "vendor");
+    vendorView.nextSteps = sellerNextStatuses(order);
     return res.status(200).json({ order: vendorView });
   } catch (error) {
     return res.status(500).json({ message: error.message });
@@ -214,8 +234,9 @@ exports.getVendorOrders = async (req, res) => {
       .populate("user", "Fullname email")
       .sort({ createdAt: -1 });
 
+    const eventsBy = await orderEvents.eventsForMany(orders.map((o) => o._id));
     // Filter order items to only include products belonging to this vendor
-    const filteredOrders = orders.map((order) => {
+    const filteredOrders = await Promise.all(orders.map(async (order) => {
       const vendorItems = order.items.filter(
         (item) => item.vendor && vendorIds.includes(item.vendor.toString()),
       );
@@ -250,14 +271,60 @@ exports.getVendorOrders = async (req, res) => {
           .filter((s) => s.vendor && vendorIds.includes(s.vendor.toString()))
           .reduce((sum, s) => sum + (s.fee || 0), 0),
         shippingMethod: order.shippingMethod,
+        acceptedAt: order.acceptedAt || null,
+        preparedAt: order.preparedAt || null,
+        packagedAt: order.packagedAt || null,
+        ...(await withTimeline({}, order, "vendor", { events: eventsBy[String(order._id)] || [], parcels: await parcelsOf(order._id, { forVendors: vendorIds }) })),
+        // What the seller may do next, so the screen never offers a step the server refuses.
+        nextSteps: sellerNextStatuses(order),
       };
-    });
+    }));
 
     return res.status(200).json({ orders: filteredOrders });
   } catch (error) {
     return sendError(res, error, "We could not load your orders right now. Please refresh in a moment.");
   }
 };
+
+
+// ---------------------------------------------------------------------------
+// What each reader may see of an order's delivery side.
+//  - The buyer's delivery code is shown to the buyer only once the parcel is on
+//    its way (or, for a pickup order, once it is ready). Never to sellers or admins.
+//  - Everyone gets the same eight-stage `timeline`.
+// ---------------------------------------------------------------------------
+const CODE_VISIBLE_STATUSES = ["SHIPPED", "OUT_FOR_DELIVERY"];
+function buyerCodeVisible(order) {
+  if (["DELIVERED", "COMPLETED", "CANCELLED", "REFUNDED", "RETURNED", "FAILED"].includes(order.orderStatus)) return false;
+  if (order.shippingMethod === "PICKUP") return order.orderStatus === "READY_FOR_SHIPMENT";
+  return CODE_VISIBLE_STATUSES.includes(order.orderStatus);
+}
+const withoutCode = (body) => { const out = { ...body }; delete out.deliveryOtp; delete out.deliveryOtpAttempts; return out; };
+const asJson = (order) => (typeof order.toJSON === "function" ? order.toJSON() : { ...order });
+
+/** The parcel summary (no codes) for the people who may see who carries what. */
+async function parcelsOf(orderId, { forVendors } = {}) {
+  const filter = { order: String(orderId), status: { $ne: "CANCELLED" } };
+  if (forVendors) filter.vendor = { $in: forVendors };
+  const rows = await Delivery.find(filter).lean();
+  const out = [];
+  for (const d of rows) out.push(await deliveryService.vendorParcel(d));
+  return out.map((p, i) => ({ ...p, vendor: String(rows[i].vendor), deliveredAt: rows[i].deliveredAt || null, settlementStatus: rows[i].settlementStatus || null }));
+}
+
+/** The buyer sees who is bringing the parcel, not their phone or plate. */
+const buyerParcel = (p) => ({ ...p, rider: p.rider ? { name: p.rider.name, vehicle: p.rider.vehicle } : null });
+
+/** Adds `timeline` (and `deliveries`) to a plain order body. `view` is buyer | vendor | admin. */
+async function withTimeline(body, order, view, { events, parcels } = {}) {
+  const evs = events || (await orderEvents.eventsFor(order._id));
+  const mine = parcels || [];
+  const single = mine.length === 1 ? await Delivery.findById(mine[0].id).lean() : null;
+  body.timeline = orderEvents.stagesFor(order, { delivery: single, events: evs });
+  body.deliveries = mine;
+  body.vehicleRequirement = mine[0]?.minVehicle || null;
+  return body;
+}
 
 // ---------------------------------------------------------------------------
 // Seller order flow (enforced server-side; super_admin keeps full control).
@@ -276,6 +343,13 @@ const SELLER_FLOW = {
 const sellerCollectsPayment = (order) =>
   order.source === "MANUAL" && (order.paidOffline || order.paymentMethod === "CASH_ON_DELIVERY");
 
+// Online orders walk one strict path, and only the seller walks it:
+//   CONFIRMED → ACCEPTED → PROCESSING (preparing) → PREPARED → PACKAGED → READY_FOR_SHIPMENT.
+// Orders made before this path existed (already preparing without an acceptance) and
+// orders the seller recorded by hand keep their older, looser steps.
+const strictFlow = (order) =>
+  order.source !== "MANUAL" && (Boolean(order.acceptedAt) || ["PENDING", "CONFIRMED"].includes(order.orderStatus));
+
 // Where the buyer collects each parcel of a pickup order.
 async function pickupLocationsFor(order) {
   const shippingService = require("../services/shipping.service");
@@ -287,8 +361,19 @@ async function pickupLocationsFor(order) {
 function sellerNextStatuses(order) {
   // A pickup order is never shipped: once it is ready, the buyer collects it
   // and gives the seller the delivery code.
-  const flow = order.shippingMethod === "PICKUP" ? { ...SELLER_FLOW, READY_FOR_SHIPMENT: ["CANCELLED"] } : SELLER_FLOW;
-  const next = [...(flow[order.orderStatus] || [])];
+  const flow = order.shippingMethod === "PICKUP" ? { ...SELLER_FLOW, READY_FOR_SHIPMENT: ["CANCELLED"] } : { ...SELLER_FLOW };
+  let next;
+  if (strictFlow(order) && ["PENDING", "CONFIRMED", "PROCESSING"].includes(order.orderStatus)) {
+    if (order.orderStatus === "PROCESSING") {
+      next = !order.preparedAt ? ["PREPARED", "CANCELLED"] : !order.packagedAt ? ["PACKAGED", "CANCELLED"] : ["READY_FOR_SHIPMENT", "CANCELLED"];
+    } else if (order.orderStatus === "CONFIRMED") {
+      next = order.acceptedAt ? ["PROCESSING", "CANCELLED"] : ["ACCEPTED", "CANCELLED"];
+    } else {
+      next = ["CANCELLED"];
+    }
+  } else {
+    next = [...(flow[order.orderStatus] || [])];
+  }
   if (sellerCollectsPayment(order)) {
     const deliverFrom = order.shippingMethod === "PICKUP"
       ? ["CONFIRMED", "PROCESSING", "READY_FOR_SHIPMENT"]
@@ -358,31 +443,32 @@ async function cancelBySeller(order, vendorIds, reason) {
 // code, and payment status only through the payment provider.
 const FULFILMENT_FLOW = ["CONFIRMED", "PROCESSING", "READY_FOR_SHIPMENT", "SHIPPED", "OUT_FOR_DELIVERY"];
 const DELIVERY_OTP_MAX_ATTEMPTS = 5;
+const SELLER_STEPS = ["ACCEPTED", "PROCESSING", "PREPARED", "PACKAGED", "READY_FOR_SHIPMENT", "SHIPPED", "OUT_FOR_DELIVERY"];
 
-async function advanceFulfilment({ order, status, actor, sellerIds = handover.vendorsOf(order) }) {
-  const next = String(status || "").toUpperCase();
-  // Parcels Ikiguzi riders carry move on with the rider, not the seller.
+/**
+ * One seller step. Only the seller (never an admin) calls this. A multi-seller
+ * order shares its order-level stages, so a second seller repeating a step the first
+ * already took still gets its own parcels started or made ready.
+ */
+async function advanceFulfilment({ order, status, actor, sellerIds = handover.vendorsOf(order), minVehicle }) {
+  let next = String(status || "").toUpperCase();
+  if (next === "CONFIRMED") next = "ACCEPTED";
   const riderParcels = sellerIds.filter((id) => deliveryService.isRiderParcel(order, id));
+  const shared = handover.vendorsOf(order).length > 1;
+  if (!SELLER_STEPS.includes(next)) {
+    throw checkoutService.httpError(400, "Choose one of: accepted, processing, prepared, packaged, ready for shipment, shipped, out for delivery. Delivery is confirmed with the buyer's code.");
+  }
   if (["SHIPPED", "OUT_FOR_DELIVERY"].includes(next) && riderParcels.length && riderParcels.length === sellerIds.length) {
-    throw checkoutService.httpError(400, "An Ikiguzi rider collects this parcel. The order moves on when the rider picks it up.");
+    throw checkoutService.httpError(400, "An Ikiguzi delivery person collects this parcel. The order moves on when you enter their pickup code.");
   }
-  // Another seller already marked the order ready: this seller's ready parcel
-  // still has to reach a rider.
-  if (next === "READY_FOR_SHIPMENT" && riderParcels.length && FULFILMENT_FLOW.indexOf(order.orderStatus) >= FULFILMENT_FLOW.indexOf(next)) {
-    await deliveryService.createForOrder(order, riderParcels);
-    return order;
-  }
-  // Likewise for preparing: this seller's parcel is offered to riders now.
-  if (next === "PROCESSING" && riderParcels.length && order.paymentStatus === "PAID" && FULFILMENT_FLOW.indexOf(order.orderStatus) >= FULFILMENT_FLOW.indexOf(next)) {
-    await deliveryService.sellerStarted(order, riderParcels);
-    return order;
-  }
-  if (!FULFILMENT_FLOW.includes(next)) {
-    throw checkoutService.httpError(400, "Choose one of: processing, ready for shipment, shipped, out for delivery. Delivery is confirmed with the buyer's code.");
+  let vehicle;
+  if (minVehicle !== undefined && minVehicle !== null && minVehicle !== "") {
+    vehicle = cfgDelivery.readVehicle(minVehicle);
+    if (!vehicle) throw checkoutService.httpError(400, "Choose the smallest vehicle this order needs: bicycle, motorcycle or car.");
   }
   // Paid orders, and cash-on-delivery orders recorded by the seller (the
   // customer pays when the parcel arrives).
-  const isCashOnDelivery = order.paymentMethod === "CASH_ON_DELIVERY" && order.paymentStatus === "PENDING" && order.orderStatus !== "PENDING";
+  const isCashOnDelivery = order.paymentMethod === "CASH_ON_DELIVERY" && order.paymentStatus === "PENDING";
   if (order.paymentStatus !== "PAID" && !isCashOnDelivery) {
     throw checkoutService.httpError(400, order.paymentStatus === "DISPUTED"
       ? "This order is under dispute review. Wait for Ikiguzi's decision before moving it."
@@ -391,26 +477,85 @@ async function advanceFulfilment({ order, status, actor, sellerIds = handover.ve
   if (order.shippingMethod === "PICKUP" && ["SHIPPED", "OUT_FOR_DELIVERY"].includes(next)) {
     throw checkoutService.httpError(400, "The buyer collects this order, so it isn't shipped. Mark it ready, then enter the buyer's code when they collect it.");
   }
-  const current = FULFILMENT_FLOW.indexOf(order.orderStatus === "PENDING" ? "CONFIRMED" : order.orderStatus);
+  const idx = (st) => FULFILMENT_FLOW.indexOf(st === "PENDING" ? "CONFIRMED" : st);
+  const current = idx(order.orderStatus);
   if (current === -1) {
     throw checkoutService.httpError(400, `This order is ${String(order.orderStatus).toLowerCase()} and can no longer change.`);
   }
-  if (FULFILMENT_FLOW.indexOf(next) <= current) {
-    throw checkoutService.httpError(400, `This order is already ${String(order.orderStatus).toLowerCase().replace(/_/g, " ")}. Choose a later step.`);
+  const strict = strictFlow(order);
+  const bad = (msg) => checkoutService.httpError(400, msg);
+  const already = (what) => bad(`This order is already ${what}. Choose the next step.`);
+  const now = new Date();
+  const from = order.orderStatus;
+  let event = null;       // what the history records
+  let progress = null;    // what the buyer is told (orderProgress)
+  let statusMessage = false; // the older, fuller status message (ready / shipped / out for delivery)
+  let startRiders = false;
+  let readyRiders = false;
+
+  if (next === "ACCEPTED") {
+    if (order.acceptedAt || current > idx("CONFIRMED")) {
+      if (!(shared && riderParcels.length)) throw already(order.acceptedAt ? "accepted" : String(order.orderStatus).toLowerCase().replace(/_/g, " "));
+    } else {
+      order.acceptedAt = now;
+      order.orderStatus = "CONFIRMED";
+      event = "ACCEPTED"; progress = "ACCEPTED";
+    }
+    // The delivery opportunity is open to every eligible delivery person from this moment.
+    startRiders = true;
+  } else if (next === "PROCESSING") {
+    if (strict && !order.acceptedAt) throw bad("Accept the order first, then start preparing it.");
+    if (current >= idx("PROCESSING")) {
+      if (!(shared && riderParcels.length)) throw already(String(order.orderStatus).toLowerCase().replace(/_/g, " "));
+    } else {
+      order.orderStatus = "PROCESSING";
+      event = "PREPARING"; progress = "PREPARING";
+    }
+    startRiders = true;
+  } else if (next === "PREPARED") {
+    if (current < idx("PROCESSING")) throw bad("Start preparing the order first.");
+    if (current > idx("PROCESSING") && strict) throw already("packaged and ready");
+    if (order.preparedAt) { if (!shared) throw already("prepared"); } else { order.preparedAt = now; event = "PREPARED"; progress = "PREPARED"; }
+  } else if (next === "PACKAGED") {
+    if (current < idx("PROCESSING")) throw bad("Start preparing the order first.");
+    if (strict && !order.preparedAt) throw bad("Mark the products prepared before packaging them.");
+    if (order.packagedAt) { if (!shared) throw already("packaged"); } else { order.packagedAt = now; event = "PACKAGED"; progress = "PACKAGED"; }
+  } else if (next === "READY_FOR_SHIPMENT") {
+    if (strict && !order.packagedAt) throw bad("Mark the products prepared and packaged before marking the order ready.");
+    if (current >= idx("READY_FOR_SHIPMENT")) {
+      if (!(shared && riderParcels.length)) throw already(String(order.orderStatus).toLowerCase().replace(/_/g, " "));
+    } else {
+      order.orderStatus = "READY_FOR_SHIPMENT";
+      event = "READY_FOR_PICKUP"; statusMessage = true;
+    }
+    readyRiders = true;
+  } else {
+    // SHIPPED / OUT_FOR_DELIVERY: the seller's own delivery (a rider's parcels move with the rider).
+    if (strict && current < idx("READY_FOR_SHIPMENT")) throw bad("Mark the order ready first.");
+    if (idx(next) <= current) throw already(String(order.orderStatus).toLowerCase().replace(/_/g, " "));
+    order.orderStatus = next;
+    if (!order.shippedAt) order.shippedAt = now;
+    statusMessage = true;
+    if (next === "OUT_FOR_DELIVERY") event = "ON_THE_WAY";
   }
-  order.orderStatus = next;
-  // When the parcel leaves the seller; automatic release counts from here.
-  if (["SHIPPED", "OUT_FOR_DELIVERY"].includes(next) && !order.shippedAt) order.shippedAt = new Date();
-  await order.save();
-  socketService.emitOrderStatusUpdate(order);
-  notifications.orderStatusChanged(order, actor).catch(() => {});
-  // Riders are told about a parcel only once its seller starts preparing it.
-  if (next === "READY_FOR_SHIPMENT" && riderParcels.length) await deliveryService.createForOrder(order, riderParcels);
-  else if (next === "PROCESSING" && riderParcels.length) await deliveryService.sellerStarted(order, riderParcels);
-  // A rider who accepted early follows the seller's steps.
-  else if (riderParcels.length) await deliveryService.sellerStepped(order, riderParcels, next).catch(() => {});
+
+  if (event) {
+    await order.save();
+    await orderEvents.log({ order, event, from, to: order.orderStatus, actor, role: actor?.role });
+    socketService.emitOrderStatusUpdate(order);
+  }
+  if (statusMessage) notifications.orderStatusChanged(order, actor).catch(() => {});
+  else if (progress) notifications.orderProgress(order, progress).catch(() => {});
+  // Riders are offered a parcel from the moment its seller accepts it, so one can head over while it is prepared.
+  if (riderParcels.length) {
+    if (startRiders) await deliveryService.sellerStarted(order, riderParcels, { minVehicle: vehicle });
+    else if (readyRiders) await deliveryService.createForOrder(order, riderParcels, { minVehicle: vehicle });
+    else await deliveryService.sellerStepped(order, riderParcels, next).catch(() => {});
+    if (vehicle) await deliveryService.setMinVehicle({ actor, vendorIds: riderParcels, orderId: order._id, vehicle }).catch(() => {});
+  }
   return order;
 }
+exports.advanceFulfilment = advanceFulfilment;
 
 // @desc    Seller moves its order forward (processing → shipped → out for delivery)
 // @route   PATCH /api/orders/vendor/status   { orderId, status }
@@ -430,33 +575,39 @@ exports.sellerDeliversItself = async (req, res) => {
   }
 };
 
+// The seller's id(s): themselves, plus the owner they work for (supplier team).
+const sellerIdsOf = (req) => {
+  const ids = [String(req.user.id)];
+  if (req.vendorId || req.targetVendorId) ids.push(String(req.vendorId || req.targetVendorId));
+  return ids;
+};
+
+async function sellerStep(req, res, orderId, status) {
+  if (!orm.isValidObjectId(orderId)) return res.status(400).json({ message: "A valid order ID is required." });
+  const order = await Order.findById(orderId);
+  if (!order) return res.status(404).json({ message: "Order not found." });
+  const vendorIds = sellerIdsOf(req);
+  // Admins are observers: they have no ordinary step to take, only the audited intervention.
+  if (!["vendor", "supplier"].includes(req.user.role) || !order.items.some((item) => item.vendor && vendorIds.includes(String(item.vendor)))) {
+    return res.status(403).json({ message: "Only the seller of these items can move this order forward." });
+  }
+  if (String(status || "").toUpperCase() === "CANCELLED") {
+    const sellerId = req.user.role === "supplier" ? req.vendorId : undefined;
+    const result = await cancelOrder({ orderId: order._id, actor: req.user, sellerId });
+    return res.status(200).json({ message: "Order cancelled and the buyer refunded.", order: result.order });
+  }
+  const sellerIds = handover.vendorsOf(order).filter((v) => vendorIds.includes(v));
+  await advanceFulfilment({ order, status, actor: req.user, sellerIds, minVehicle: req.body.minVehicle ?? req.body.vehicle });
+  return res.status(200).json({ message: "Order updated successfully", order, nextSteps: sellerNextStatuses(order) });
+}
+
 exports.updateVendorOrderStatus = async (req, res) => {
   try {
     const { orderId, status, paymentStatus } = req.body;
     if (paymentStatus !== undefined) {
       return res.status(400).json({ message: "Payment status is set by the payment provider and cannot be changed here." });
     }
-    if (!orm.isValidObjectId(orderId)) {
-      return res.status(400).json({ message: "A valid order ID is required." });
-    }
-    const order = await Order.findById(orderId);
-    if (!order) return res.status(404).json({ message: "Order not found." });
-
-    const vendorIds = [String(req.user.id)];
-    if (req.vendorId || req.targetVendorId) vendorIds.push(String(req.vendorId || req.targetVendorId));
-    const ownsItems = order.items.some((item) => item.vendor && vendorIds.includes(String(item.vendor)));
-    if (!ownsItems && req.user.role !== "super_admin") {
-      return res.status(403).json({ message: "Access denied: You do not own items in this order." });
-    }
-
-    if (String(status || "").toUpperCase() === "CANCELLED") {
-      const sellerId = req.user.role === "supplier" ? req.vendorId : undefined;
-      const result = await cancelOrder({ orderId: order._id, actor: req.user, sellerId });
-      return res.status(200).json({ message: "Order cancelled and the buyer refunded.", order: result.order });
-    }
-    const sellerIds = req.user.role === "super_admin" ? undefined : handover.vendorsOf(order).filter((v) => vendorIds.includes(v));
-    await advanceFulfilment({ order, status, actor: req.user, sellerIds });
-    return res.status(200).json({ message: "Order updated successfully", order });
+    return await sellerStep(req, res, orderId, status);
   } catch (error) {
     return sendError(res, error);
   }
@@ -464,34 +615,41 @@ exports.updateVendorOrderStatus = async (req, res) => {
 
 // @desc    Update Order Status (e.g., PENDING -> PROCESSING -> SHIPPED -> DELIVERED)
 // @route   PATCH /api/orders/:id/status
-// @access  Private (Vendor / Admin)
-// @desc    Move an order forward by id (same rules as the vendor route)
-// @route   PATCH /api/orders/:id/status   { status }
-// @access  Private (Vendor owning items, Super Admin)
+// @access  Private (the seller of the items)
+// Same rules as the vendor route, by id. Admins have no ordinary step here.
 exports.updateOrderStatus = async (req, res) => {
   try {
-    const { id } = req.params;
-    if (!orm.isValidObjectId(id)) return res.status(400).json({ message: "A valid order ID is required." });
-    const order = await Order.findById(id);
-    if (!order) return res.status(404).json({ message: "Order not found." });
-
-    if (req.user.role !== "super_admin") {
-      const ownsItems = order.items.some((item) => item.vendor && String(item.vendor) === String(req.user.id));
-      if (!ownsItems) return res.status(403).json({ message: "Access denied: You do not own items in this order." });
-    }
-
-    if (String(req.body.status || "").toUpperCase() === "CANCELLED") {
-      const result = await cancelOrder({ orderId: order._id, actor: req.user });
-      return res.status(200).json({ message: "Order cancelled and the buyer refunded.", order: result.order });
-    }
-    const sellerIds = req.user.role === "super_admin" ? undefined : [String(req.user.id)];
-    await advanceFulfilment({ order, status: req.body.status, actor: req.user, sellerIds });
-    return res.status(200).json({ message: `Order status updated to ${order.orderStatus}.`, order });
+    return await sellerStep(req, res, req.params.id, req.body.status);
   } catch (error) {
     return sendError(res, error);
   }
 };
 
+// @desc    The seller enters the pickup code the delivery person shows: that alone confirms collection
+// @route   POST /api/orders/vendor/:id/verify-pickup   { code }
+// @access  Private (Vendor, Supplier)
+exports.verifyPickupCode = async (req, res) => {
+  try {
+    if (!orm.isValidObjectId(req.params.id)) return res.status(400).json({ message: "A valid order ID is required." });
+    const result = await deliveryService.verifyPickup({ actor: req.user, vendorIds: sellerIdsOf(req), orderId: req.params.id, code: req.body?.code });
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// @desc    The seller changes the smallest vehicle an order needs (before collection)
+// @route   PATCH /api/orders/vendor/:id/vehicle   { vehicle }
+// @access  Private (Vendor, Supplier)
+exports.setVehicleRequirement = async (req, res) => {
+  try {
+    if (!orm.isValidObjectId(req.params.id)) return res.status(400).json({ message: "A valid order ID is required." });
+    const result = await deliveryService.setMinVehicle({ actor: req.user, vendorIds: sellerIdsOf(req), orderId: req.params.id, vehicle: req.body?.vehicle ?? req.body?.minVehicle });
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
 
 // @desc    Confirm Order Delivery & Release Escrow Funds
 // @route   PATCH /api/orders/:id/deliver
@@ -520,14 +678,23 @@ exports.confirmOrderDelivery = async (req, res) => {
 
     const role = req.user.role;
     const orderVendors = [...new Set(order.items.filter((i) => i.vendor).map((i) => String(i.vendor)))];
-    // Suppliers sell their published products like vendors.
+    // Only the seller hands over, and only parcels the seller delivers itself (or the buyer collects):
+    // a delivery person confirms their own parcels with the buyer's code, and an admin never does
+    // this; Ikiguzi's own step is the audited intervention.
     // A supplier team member confirms for the supplier owner (req.vendorId).
     const sellerRole = role === "vendor" || role === "supplier";
     const sellerId = String((role === "supplier" && req.vendorId) || req.user.id);
-    const isVendor = sellerRole || (role === "super_admin" && req.user.isSellerEnabled && orderVendors.includes(sellerId));
-    if (sellerRole && !orderVendors.includes(sellerId)) {
+    if (!sellerRole) {
+      await session.abortTransaction();
+      return res.status(403).json({ message: "Only the seller or the delivery person confirms delivery with the buyer's code." });
+    }
+    if (!orderVendors.includes(sellerId)) {
       await session.abortTransaction();
       return res.status(403).json({ message: "You do not sell items in this order." });
+    }
+    if (deliveryService.isRiderParcel(order, sellerId)) {
+      await session.abortTransaction();
+      return res.status(409).json({ message: "An Ikiguzi delivery person delivers this parcel and confirms it with the buyer's code. To collect it, enter the delivery person's pickup code instead." });
     }
 
     if (["DELIVERED", "COMPLETED"].includes(order.orderStatus)) {
@@ -563,11 +730,12 @@ exports.confirmOrderDelivery = async (req, res) => {
       return res.status(400).json({ message: left > 0 ? `Wrong delivery code. ${left} attempt${left === 1 ? "" : "s"} left.` : "Wrong delivery code. This delivery is now locked for Ikiguzi support." });
     }
 
-    const releaseFor = isVendor && role !== "super_admin" ? [sellerId] : orderVendors;
+    const releaseFor = [sellerId];
     const { complete } = await handover.handOver({ order, vendorIds: releaseFor, session });
 
     await session.commitTransaction();
     socketService.emitOrderStatusUpdate(order);
+    await orderEvents.log({ order, event: "DELIVERY_VERIFIED", from: order.orderStatus === "DELIVERED" ? "OUT_FOR_DELIVERY" : undefined, to: complete ? "DELIVERED" : undefined, actor: req.user, role, reference: "seller-handover" });
     notifications.orderDelivered(order, { complete, vendorIds: releaseFor }).catch(() => {});
 
     return res.status(200).json({
@@ -593,8 +761,18 @@ exports.getAllOrders = async (req, res) => {
       .populate("user", "Fullname email phone")
       .populate("items.vendor", "Fullname companyName email phone")
       .sort({ createdAt: -1 });
-
-    return res.status(200).json({ orders });
+    const eventsBy = await orderEvents.eventsForMany(orders.map((o) => o._id));
+    const parcels = await Delivery.find({ order: { $in: orders.map((o) => String(o._id)) }, status: { $ne: "CANCELLED" } }).lean();
+    const byOrder = {};
+    for (const d of parcels) (byOrder[String(d.order)] ||= []).push(d);
+    const body = [];
+    for (const order of orders) {
+      const mine = [];
+      for (const d of byOrder[String(order._id)] || []) mine.push({ ...(await deliveryService.vendorParcel(d)), vendor: String(d.vendor), deliveredAt: d.deliveredAt || null, settlementStatus: d.settlementStatus || null });
+      // The admin watches; the buyer's delivery code is never part of it.
+      body.push(await withTimeline(withoutCode(asJson(order)), order, "admin", { events: eventsBy[String(order._id)] || [], parcels: mine }));
+    }
+    return res.status(200).json({ orders: body });
   } catch (error) {
     return res.status(500).json({ message: error.message });
   }
@@ -707,6 +885,12 @@ async function cancelOrder({ orderId, actor, reason, sellerId: actingFor }) {
     (order.items || []).filter((item) => item.product).map((item) => ({ product: item.product, variant: item.variant, deal: item.deal, quantity: item.quantity })),
   );
   socketService.emitOrderStatusUpdate(order);
+  // The history says who ended it: the buyer, the seller (a rejection if it hadn't accepted yet), or Ikiguzi.
+  const byBuyer = String(order.user) === String(actor.id);
+  await orderEvents.log({
+    order, event: !byBuyer && !order.acceptedAt && ["vendor", "supplier"].includes(actor.role) ? "ORDER_REJECTED" : "ORDER_CANCELLED",
+    to: "CANCELLED", actor, role: actor.role, reason: order.cancellationReason,
+  });
 
   let refundSent = false;
   if (isPaid && !paidOutsideMvec) {

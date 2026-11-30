@@ -34,18 +34,42 @@ const settings = () => ({
   // A rider carries one parcel at a time.
   maxActive: 1,
   codeMaxAttempts: 5,
+  // The pickup code the rider shows the seller: wrong tries before it locks, and how long it lasts.
+  pickupCodeMaxAttempts: num("DELIVERY_PICKUP_CODE_MAX_ATTEMPTS", 5),
+  pickupCodeHours: num("DELIVERY_PICKUP_CODE_HOURS", 12),
+  // A rider this close to the store counts as arriving (the seller is told once).
+  arrivingKm: num("DELIVERY_ARRIVING_KM", 0.3),
 });
+
+// Vehicles, smallest first. A seller names the smallest vehicle an order needs;
+// any rider whose vehicle ranks the same or higher may carry it.
+const VEHICLES = ["BICYCLE", "MOTORCYCLE", "CAR"];
+const VEHICLE_RANK = { BICYCLE: 1, MOTORCYCLE: 2, CAR: 3 };
+const VEHICLE_LABEL = { BICYCLE: "Bicycle", MOTORCYCLE: "Motorcycle", CAR: "Car" };
+// Older apps still send MOTORBIKE; it means the same as MOTORCYCLE.
+const VEHICLE_ALIAS = { MOTORBIKE: "MOTORCYCLE", MOTOR: "MOTORCYCLE", BIKE: "BICYCLE" };
+
+/** A vehicle name from a client, or null when it isn't one of the three (walking is not a vehicle). */
+function readVehicle(value) {
+  const key = String(value || "").trim().toUpperCase().replace(/\s+/g, "_");
+  const vehicle = VEHICLE_ALIAS[key] || key;
+  return VEHICLES.includes(vehicle) ? vehicle : null;
+}
+
+/** Whether a rider on `riderVehicle` may carry a parcel that needs at least `minVehicle`. */
+const canCarry = (riderVehicle, minVehicle) => (VEHICLE_RANK[riderVehicle] || 0) >= (VEHICLE_RANK[minVehicle || "BICYCLE"] || 1);
 
 // A parcel's life, and which step may follow which.
 const STATUSES = ["READY_FOR_PICKUP", "ASSIGNED", "PICKED_UP", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"];
-const RIDER_STEPS = { ASSIGNED: ["PICKED_UP"], PICKED_UP: ["OUT_FOR_DELIVERY"], OUT_FOR_DELIVERY: [] };
+// Collecting is not a rider step: the seller entering the rider's pickup code does it.
+const RIDER_STEPS = { PICKED_UP: ["OUT_FOR_DELIVERY"], OUT_FOR_DELIVERY: [] };
 const ACTIVE = ["ASSIGNED", "PICKED_UP", "OUT_FOR_DELIVERY"];
 
 const LABELS = {
-  READY_FOR_PICKUP: "Waiting for a rider",
-  ASSIGNED: "Rider on the way to the store",
-  PICKED_UP: "Picked up",
-  OUT_FOR_DELIVERY: "On the way to the buyer",
+  READY_FOR_PICKUP: "Available for delivery",
+  ASSIGNED: "Claimed",
+  PICKED_UP: "Collected",
+  OUT_FOR_DELIVERY: "On the way",
   DELIVERED: "Delivered",
   CANCELLED: "Cancelled",
 };
@@ -83,4 +107,7 @@ function readPin(body = {}, { required = false, label = "location" } = {}) {
   return point;
 }
 
-module.exports = { settings, STATUSES, RIDER_STEPS, ACTIVE, LABELS, haversineKm, quote, readPin, inRwanda };
+module.exports = {
+  settings, STATUSES, RIDER_STEPS, ACTIVE, LABELS, haversineKm, quote, readPin, inRwanda,
+  VEHICLES, VEHICLE_RANK, VEHICLE_LABEL, readVehicle, canCarry,
+};

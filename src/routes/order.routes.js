@@ -51,7 +51,7 @@ router.post("/checkout", limits.checkout, createCheckoutOrder);
 router.post("/direct-checkout", limits.checkout, directCheckout);
 router.get("/my-orders", getMyOrders);
 // Keep this before /:id; otherwise "deliverable" is parsed as an order ID.
-router.get("/deliverable", authorize("vendor", "supplier", "super_admin"), supplierSeller(), getDeliverable);
+router.get("/deliverable", authorize("vendor", "supplier"), supplierSeller(), getDeliverable);
 router.get("/vendor/orders", authorize("vendor", "supplier"), supplierSeller(), getVendorOrders);
 // Seller records an order taken outside the online checkout (staff need the orders permission).
 router.post("/vendor/manual", authorize("vendor"), checkStaffPermission("canManageOrders"), limits.checkout, require("../controllers/manualOrder.controller").createManualOrder);
@@ -62,9 +62,24 @@ router.post("/:id/cancel", protect, cancelOrderByBuyer);
 // the order permission; the handler also checks the order has their items.
 router.patch(
   "/vendor/status",
-  authorize("vendor", "supplier", "super_admin"),
+  authorize("vendor", "supplier"),
   sellerOrders("canManageOrders"),
   updateVendorOrderStatus,
+);
+// The seller types the pickup code the delivery person shows: that alone confirms collection.
+router.post(
+  "/vendor/:id/verify-pickup",
+  authorize("vendor", "supplier"),
+  sellerOrders("canManageOrders"),
+  limits.verifyCode,
+  require("../controllers/order.controller").verifyPickupCode,
+);
+// The seller changes the smallest vehicle the order needs (before collection).
+router.patch(
+  "/vendor/:id/vehicle",
+  authorize("vendor", "supplier"),
+  sellerOrders("canManageOrders"),
+  require("../controllers/order.controller").setVehicleRequirement,
 );
 router.post(
   "/vendor/:id/self-deliver",
@@ -75,12 +90,13 @@ router.post(
 router.patch(
   "/:id/status",
   protect,
-  authorize("vendor", "admin", "super_admin"),
+  authorize("vendor", "supplier"),
+  sellerOrders("canManageOrders"),
   updateOrderStatus,
 );
 
 // Direct route for confirming delivery and unlocking earnings
-router.patch("/:id/deliver", protect, authorize("super_admin", "vendor", "supplier"), supplierSeller("supply"), confirmOrderDelivery);
+router.patch("/:id/deliver", protect, authorize("vendor", "supplier"), supplierSeller("supply"), confirmOrderDelivery);
 
 
 module.exports = router;

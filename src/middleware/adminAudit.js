@@ -19,6 +19,7 @@ const RULES = [
   ["PATCH", /^\/api\/orders\/([^/]+)\/status$/, "Order", (b) => `Order status set to ${lower(b.status)}`],
   ["PATCH", /^\/api\/orders\/([^/]+)\/deliver$/, "Order", () => "Delivery confirmed with the buyer's code"],
   ["PATCH", /^\/api\/orders\/([^/]+)\/out-for-delivery$/, "Order", () => "Order marked out for delivery"],
+  ["POST", /^\/api\/admin\/orders\/([^/]+)\/intervene$/, "Order", (b) => `Ikiguzi stepped into the delivery: ${lower(b.action)}`],
   ["POST", /^\/api\/orders\/([^/]+)\/cancel$/, "Order", () => "Order cancelled"],
   ["POST", /^\/api\/vendors\/become-seller$/, "Seller mode", () => "Seller mode activated for the admin account"],
   ["POST", /^\/api\/admin\/vendor-payouts\/([^/]+)\/approve$/, "Seller payout", () => "Seller withdrawal approved"],

@@ -88,7 +88,7 @@ exports.stats = run((req) => deliveryService.stats(req.user));
 exports.wallet = run((req) => deliveryService.wallet(req.user));
 exports.accept = run((req) => deliveryService.accept(req.user, req.params.id));
 exports.reject = run((req) => deliveryService.reject(req.user, req.params.id));
-exports.release = run((req) => deliveryService.release(req.user, req.params.id));
+exports.release = run((req) => deliveryService.release(req.user, req.params.id, req.body));
 exports.status = run((req) => deliveryService.updateStatus(req.user, req.params.id, req.body));
 exports.confirm = run((req) => deliveryService.confirm(req.user, req.params.id, req.body));
 exports.navigation = run((req) => trackingService.riderNavigation(req.user, req.params.id));
@@ -106,4 +106,6 @@ exports.orderLive = async (req, res) => {
 exports.adminList = run((req) => deliveryService.listRiders(req.query));
 exports.adminReview = run((req) => deliveryService.reviewRider(req.params.id, req.body));
 exports.adminDeliveries = run(() => trackingService.activeDeliveries());
-exports.adminRelease = run((req) => deliveryService.adminRelease(req.params.id, req.body));
+// Exceptional, audited: the only way an admin moves an order's delivery (reason required).
+exports.adminIntervene = run((req) => deliveryService.intervene(req.user, req.params.id, req.body));
+exports.adminRelease = run((req) => deliveryService.adminRelease(req.params.id, { ...req.body, admin: req.user }));

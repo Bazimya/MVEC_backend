@@ -379,7 +379,7 @@ describe("Financials & Payments Integration Suite", () => {
 
       const updatedOrder = await Order.findById(order._id);
       expect(updatedOrder.paymentStatus).toBe("PAID");
-      expect(updatedOrder.orderStatus).toBe("PROCESSING");
+      expect(updatedOrder.orderStatus).toBe("CONFIRMED"); // paid and confirmed; the seller accepts it next
 
       const snapshots = await PricingSnapshot.find({ order: order._id });
       expect(snapshots.length).toBeGreaterThan(0);

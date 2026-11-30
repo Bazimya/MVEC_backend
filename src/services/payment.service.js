@@ -72,7 +72,8 @@ exports.processPaymentWebhook = async ({ provider, externalTransactionId, orderI
 
     // 4. Update Order Status & Legacy Status Field
     order.paymentStatus = "PAID";
-    order.orderStatus = "PROCESSING";
+    // Paid and confirmed. The seller accepts and prepares it from here (stage 1 of 8).
+    order.orderStatus = "CONFIRMED";
     if (paymentMethod) order.paymentMethod = paymentMethod;
     order.paidAt = new Date();
     if (!order.deliveryOtp) {
@@ -168,7 +169,8 @@ exports.processPaymentWebhook = async ({ provider, externalTransactionId, orderI
     socketService.emitOrderStatusUpdate(order);
     socketService.emitToRoom(`user:${order.user}`, "payment_confirmed", { orderId: order._id.toString() });
     await require("./notification.service").paymentConfirmed(order).catch((err) => console.error("Payment notification failed:", err.message));
-    // Rider parcels are offered now, so a rider can head over while the seller prepares them.
+    // Riders hear nothing yet: a parcel is offered once its seller accepts the order.
+    await require("./orderEvents.service").log({ order, event: "ORDER_PAID", from: "PENDING", to: "CONFIRMED", role: "system", reference: paymentId ? `payment:${paymentId}` : undefined });
     await require("./delivery.service").orderPaid(order).catch((err) => console.error("Rider offer failed:", err.message));
 
     return { status: "SUCCESS", order, webhookLog };

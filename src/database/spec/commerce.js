@@ -92,6 +92,10 @@ module.exports = [
       deliveryOtpAttempts: int({ required: true, default: 0 }),
       deliveredVendors: json([], { ref: "users", array: true }),
       shippedAt: date(),
+      // The seller's own steps (the order's status says where it is; these say when).
+      acceptedAt: date(),
+      preparedAt: date(),
+      packagedAt: date(),
       paymentReminderSentAt: date(),
       isDelivered: bool(false),
       deliveredAt: date(),

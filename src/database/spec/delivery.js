@@ -7,7 +7,8 @@ module.exports = [
     model: "Rider", table: "riders", collection: "riders",
     fields: {
       user: ref("users", { required: true, unique: true, fk: false }),
-      vehicleType: en(["MOTORBIKE", "BICYCLE", "CAR", "ON_FOOT"], { default: "MOTORBIKE", required: true }),
+      // Bicycle, motorcycle or car (walking is not a delivery vehicle).
+      vehicleType: en(["MOTORCYCLE", "BICYCLE", "CAR"], { default: "MOTORCYCLE", required: true }),
       plateNumber: str({ len: 20 }),
       status: en(["PENDING", "APPROVED", "REJECTED", "SUSPENDED"], { default: "PENDING", required: true }),
       reviewNote: str({ len: 300 }),
@@ -64,6 +65,41 @@ module.exports = [
       lateAt: date(),
       pickedUpAt: date(),
       deliveredAt: date(),
+      // The smallest vehicle the seller says this parcel needs.
+      minVehicle: en(["BICYCLE", "MOTORCYCLE", "CAR"], { default: "BICYCLE", required: true }),
+      // The code the claiming rider shows the seller. The seller entering it is what
+      // confirms collection; it is cleared the moment it works (never reusable).
+      pickupCode: str({ len: 8 }),
+      pickupCodeExpiresAt: date(),
+      pickupCodeAttempts: int({ required: true, default: 0 }),
+      pickupVerifiedAt: date(),
+      pickupVerifiedBy: ref("users", { fk: false }),
+      // Money after the buyer's code: NONE until delivered, then PENDING → SETTLING → SETTLED, or FAILED to retry.
+      settlementStatus: en(["NONE", "PENDING", "SETTLING", "SETTLED", "FAILED"], { default: "NONE", required: true }),
+      settlementError: str({ len: 300 }),
+      settledAt: date(),
+      // Why the last rider gave the parcel back.
+      releaseReason: str({ len: 300 }),
+      // The seller was told once that the rider is close.
+      arrivingAlertedAt: date(),
+    },
+  },
+  {
+    // Everything that happens to an order, append-only: one row per event, never edited.
+    // It feeds the order timeline and the admin's audit view.
+    model: "OrderEvent", table: "order_events", collection: "order_events", timestamps: "createdAt",
+    fields: {
+      order: ref("orders", { required: true, fk: false, index: true }),
+      delivery: ref("deliveries", { fk: false }),
+      event: str({ len: 40, required: true }),
+      fromStatus: str({ len: 40 }),
+      toStatus: str({ len: 40 }),
+      actor: ref("users", { fk: false }),
+      actorRole: str({ len: 30 }),
+      reason: str({ len: 500 }),
+      // A pickup/delivery verification or assignment this event belongs to.
+      reference: str({ len: 80 }),
+      meta: json({}),
     },
   },
 ];
