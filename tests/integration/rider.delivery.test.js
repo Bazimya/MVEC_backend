@@ -55,6 +55,7 @@ describe("Ikiguzi riders deliver sellers' parcels", () => {
     app.use("/api/orders", require("../../src/routes/order.routes"));
     app.use("/api/payments", require("../../src/routes/payment.routes"));
     app.use("/api/rider", require("../../src/routes/rider.routes"));
+    app.use("/api/stores", require("../../src/routes/store.routes"));
     app.use("/api/admin", require("../../src/routes/admin.ops.routes"));
   });
 
@@ -794,5 +795,234 @@ describe("Ikiguzi riders deliver sellers' parcels", () => {
     const found = list.body.orders.find((o) => String(o._id || o.id) === String(id));
     expect(found.timeline).toHaveLength(8);
     expect(JSON.stringify(list.body)).not.toContain((await Order.findById(id)).deliveryOtp);
+  });
+
+  test("a delivery person created AFTER the order was accepted still sees it and can claim it", async () => {
+    const id = await paidOrder();
+    await preparing(id); // accepted and being prepared: nobody has signed up yet
+    expect((await Delivery.countDocuments({ order: id }))).toBe(1);
+    // A new account, registered and approved later, with no position, not online, never "offered" the parcel.
+    const late = await makeRider(30, "MOTORCYCLE");
+    const list = (await request(app).get("/api/rider/deliveries/available").set(as("r30"))).body;
+    expect(list.deliveries).toHaveLength(1);
+    expect(list.deliveries[0].orderNumber).toBe((await Order.findById(id)).orderNumber);
+    expect(JSON.stringify(list)).not.toMatch(/h\.png|mainImage/);
+    expect((await request(app).post(`/api/rider/deliveries/${list.deliveries[0].id}/accept`).set(as("r30"))).status).toBe(200);
+    expect(String((await Delivery.findOne({ order: id })).rider)).toBe(String(late._id));
+  });
+
+  test("when a store can't use delivery people, the seller and admin are told why (and no delivery job exists)", async () => {
+    await Store.updateMany({ vendor: vendor._id }, { riderDelivery: false });
+    const id = await paidOrder();
+    expect((await Order.findById(id)).shippingBreakdown[0].method).not.toBe("RIDER");
+    await preparing(id);
+    expect(await Delivery.countDocuments({ order: id })).toBe(0);
+    for (const who of ["vendor", "admin"]) {
+      const note = (await request(app).get(`/api/orders/${id}`).set(as(who))).body.order.deliveryNote;
+      expect(note).toMatch(/Ikiguzi delivery is switched off for Kigali Gadgets/);
+    }
+    await makeRider(31, "CAR");
+    expect((await request(app).get("/api/rider/deliveries/available").set(as("r31"))).body.deliveries).toHaveLength(0);
+    // A store with no pin gets that reason instead.
+    await Store.updateMany({ vendor: vendor._id }, { riderDelivery: true, pickupLat: null, pickupLng: null });
+    expect((await request(app).get(`/api/orders/${id}`).set(as("vendor"))).body.order.deliveryNote).toMatch(/no pickup pin/);
+    // A parcel delivery people carry has no such note.
+    await Store.updateMany({ vendor: vendor._id }, { pickupLat: STORE.lat, pickupLng: STORE.lng });
+    const ok = await paidOrder();
+    expect((await request(app).get(`/api/orders/${ok}`).set(as("vendor"))).body.order.deliveryNote).toBeNull();
+  });
+
+  // ------------------------------------------------- who delivers a store's orders
+  const storeOf = async () => Store.findOne({ vendor: vendor._id });
+  const setDelivery = (who, storeId, body) => request(app).put(`/api/stores/mine/${storeId}/delivery`).set(as(who)).send(body);
+  const methodOf = async (id) => (await Order.findById(id)).shippingBreakdown[0].method;
+
+  test("the vendor's switch: only the owner can change it, it must be true/false, and turning it on needs the pickup pin", async () => {
+    const store = await storeOf();
+    expect((await setDelivery("vendor", store._id, { ikiguziDelivery: "yes" })).status).toBe(400);
+    for (const who of ["buyer", "riderA", "admin"]) expect([401, 403]).toContain((await setDelivery(who, store._id, { ikiguziDelivery: false })).status);
+    const other = await User.create({ Fullname: "Other Shop", companyName: "Other Shop", email: "other2@example.com", password: "password123", phone: "0788000751", gender: "male", role: "vendor", isOnboarded: true });
+    tokens.other = jwt.sign({ userId: other._id }, secret);
+    expect((await setDelivery("other", store._id, { ikiguziDelivery: false })).status).toBe(404); // not their store
+    expect((await Store.findById(store._id)).riderDelivery).toBe(true);
+
+    const off = await setDelivery("vendor", store._id, { ikiguziDelivery: false });
+    expect([off.status, off.body.store.ikiguziDelivery]).toEqual([200, false]);
+    expect((await Store.findById(store._id)).riderDelivery).toBe(false);
+    await Store.updateMany({ _id: store._id }, { pickupLat: null, pickupLng: null });
+    const noPin = await setDelivery("vendor", store._id, { ikiguziDelivery: true });
+    expect(noPin.status).toBe(400);
+    expect(noPin.body.message).toMatch(/pickup pin/);
+    await Store.updateMany({ _id: store._id }, { pickupLat: STORE.lat, pickupLng: STORE.lng });
+    expect((await setDelivery("vendor", store._id, { ikiguziDelivery: true })).body.store.ikiguziDelivery).toBe(true);
+  });
+
+  test("switch off: new orders are the seller's own delivery and no delivery person ever sees them; switch on: Ikiguzi delivery workers", async () => {
+    const store = await storeOf();
+    await goOnline("riderA", NEAR_STORE);
+    await setDelivery("vendor", store._id, { ikiguziDelivery: false });
+    const mine = await paidOrder();
+    expect(await methodOf(mine)).toBe("STANDARD");
+    await preparing(mine);
+    expect(await Delivery.countDocuments({ order: mine })).toBe(0);
+    expect((await request(app).get("/api/rider/deliveries/available").set(as("riderA"))).body.deliveries).toHaveLength(0);
+    const asVendor = (await request(app).get(`/api/orders/${mine}`).set(as("vendor"))).body.order;
+    expect([asVendor.deliveredBy.mode, asVendor.canUseIkiguziDelivery]).toEqual(["SELLER", false]);
+    expect((await request(app).get(`/api/orders/${mine}`).set(as("admin"))).body.order.deliveredBy.label).toMatch(/seller delivers/i);
+
+    await setDelivery("vendor", store._id, { ikiguziDelivery: true });
+    const theirs = await paidOrder();
+    expect(await methodOf(theirs)).toBe("RIDER");
+    await preparing(theirs);
+    expect(await Delivery.countDocuments({ order: theirs })).toBe(1);
+    expect((await request(app).get("/api/rider/deliveries/available").set(as("riderA"))).body.deliveries).toHaveLength(1);
+    expect((await request(app).get(`/api/orders/${theirs}`).set(as("admin"))).body.order.deliveredBy.mode).toBe("IKIGUZI");
+    expect((await request(app).get(`/api/orders/${theirs}`).set(as("buyer"))).body.order.deliveredBy.mode).toBe("IKIGUZI");
+  });
+
+  test("switching off takes back unclaimed jobs at once, leaves claimed ones with their delivery person, and the backend refuses late claims", async () => {
+    const store = await storeOf();
+    await goOnline("riderA", NEAR_STORE);
+    await Rider.updateOne({ user: riderB._id }, { $set: { status: "APPROVED" } });
+    const first = await paidOrder();
+    const second = await paidOrder();
+    await preparing(first);
+    await preparing(second);
+    const jobFirst = await Delivery.findOne({ order: first });
+    const jobSecond = await Delivery.findOne({ order: second });
+    expect((await request(app).post(`/api/rider/deliveries/${jobFirst._id}/accept`).set(as("riderA"))).status).toBe(200);
+
+    const off = await setDelivery("vendor", store._id, { ikiguziDelivery: false });
+    expect([off.status, off.body.withdrawn, off.body.keptWithDeliveryPeople]).toEqual([200, 1, 1]);
+    expect(off.body.message).toMatch(/taken back/);
+    // The claimed job stays; the unclaimed one is cancelled, freed from its key and is now the seller's.
+    expect((await Delivery.findById(jobFirst._id)).status).toBe("ASSIGNED");
+    const gone = await Delivery.findById(jobSecond._id);
+    expect([gone.status, gone.jobKey]).toEqual(["CANCELLED", null]);
+    expect(await methodOf(second)).toBe("STANDARD");
+    // Nobody can see or claim it any more, even by calling the API directly.
+    expect((await request(app).get("/api/rider/deliveries/available").set(as("riderB"))).body.deliveries).toHaveLength(0);
+    expect((await request(app).get(`/api/rider/deliveries/${jobSecond._id}`).set(as("riderB"))).status).toBe(410);
+    expect((await request(app).post(`/api/rider/deliveries/${jobSecond._id}/accept`).set(as("riderB"))).status).toBeGreaterThanOrEqual(409);
+    // The buyer was told, and the history records it.
+    const OrderEvent = require("../../src/models/OrderEvent");
+    expect((await OrderEvent.findOne({ order: String(second), event: "DELIVERY_METHOD_CHANGED" }))?.reason).toMatch(/switched Ikiguzi delivery off/);
+  });
+
+  test("if the seller turns Ikiguzi delivery off after checkout but before accepting, accepting makes no delivery job", async () => {
+    const store = await storeOf();
+    const id = await paidOrder();
+    expect(await methodOf(id)).toBe("RIDER"); // priced as Ikiguzi delivery at checkout
+    await Store.updateMany({ _id: store._id }, { riderDelivery: false });
+    await preparing(id);
+    expect(await Delivery.countDocuments({ order: id })).toBe(0);
+    expect(await methodOf(id)).toBe("STANDARD");
+  });
+
+  test("no duplicate delivery jobs: repeated or simultaneous accepts and job creation make exactly one", async () => {
+    const id = await paidOrder();
+    const [a, b] = await Promise.all([step(id, "ACCEPTED"), step(id, "ACCEPTED")]);
+    expect([a.status, b.status].filter((x) => x === 200)).toHaveLength(1);
+    expect(await Delivery.countDocuments({ order: id, status: { $ne: "CANCELLED" } })).toBe(1);
+    // Processing the same order again (a retry, a worker) changes nothing.
+    const saved = await Order.findById(id);
+    await Promise.all([deliveryService.sellerStarted(saved, [String(vendor._id)]), deliveryService.sellerStarted(saved, [String(vendor._id)]), deliveryService.createForOrder(saved, [String(vendor._id)], { ready: false })]);
+    expect(await Delivery.countDocuments({ order: id })).toBe(1);
+    // The database itself refuses a second live job for the parcel.
+    let refused = false;
+    try { await Delivery.create({ order: id, vendor: String(vendor._id), jobKey: `${id}:${vendor._id}`, pickupLat: 1, pickupLng: 1, pickupName: "x", dropLat: 1, dropLng: 1 }); } catch (e) { refused = e.code === 11000; }
+    expect(refused).toBe(true);
+  });
+
+  test("two delivery people claiming at the same moment: exactly one gets it", async () => {
+    await Rider.updateOne({ user: riderB._id }, { $set: { status: "APPROVED" } });
+    const id = await paidOrder();
+    await preparing(id);
+    const [job] = await Delivery.find({ order: id });
+    const results = await Promise.all(["riderA", "riderB"].map((who) => request(app).post(`/api/rider/deliveries/${job._id}/accept`).set(as(who))));
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(await Delivery.countDocuments({ order: id, status: "ASSIGNED" })).toBe(1);
+  });
+
+  test("access: a pending delivery person, one with too small a vehicle, and non-delivery accounts are all refused by the backend", async () => {
+    const id = await paidOrder();
+    await step(id, "ACCEPTED", { minVehicle: "CAR" });
+    const [job] = await Delivery.find({ order: id });
+    await makeRider(40, "BICYCLE");
+    // Pending approval (riderB): refused. Too small: not listed, and the parcel itself is refused.
+    expect((await request(app).get("/api/rider/deliveries/available").set(as("riderB"))).status).toBe(403);
+    expect((await request(app).get("/api/rider/deliveries/available").set(as("r40"))).body.deliveries).toHaveLength(0);
+    const peek = await request(app).get(`/api/rider/deliveries/${job._id}`).set(as("r40"));
+    expect([peek.status, peek.body.delivery]).toEqual([403, undefined]);
+    expect((await request(app).post(`/api/rider/deliveries/${job._id}/accept`).set(as("r40"))).status).toBe(403);
+    for (const who of ["buyer", "vendor", "admin"]) expect([401, 403]).toContain((await request(app).get("/api/rider/deliveries/available").set(as(who))).status);
+    // A car delivery person created after the order still sees it.
+    await makeRider(41, "CAR");
+    expect((await request(app).get("/api/rider/deliveries/available").set(as("r41"))).body.deliveries).toHaveLength(1);
+  });
+
+  test("an order the seller was delivering can be handed to Ikiguzi delivery workers, only by the seller, once, and never after it ships", async () => {
+    const store = await storeOf();
+    await setDelivery("vendor", store._id, { ikiguziDelivery: false });
+    const id = await paidOrder();
+    const fee = (await Order.findById(id)).shippingBreakdown[0].fee;
+    await preparing(id);
+    expect(await Delivery.countDocuments({ order: id })).toBe(0);
+    const handOff = (who) => request(app).post(`/api/orders/vendor/${id}/ikiguzi-delivery`).set(as(who)).send({});
+    // The store has Ikiguzi delivery off: refused with the reason.
+    expect((await handOff("vendor")).status).toBe(409);
+    await setDelivery("vendor", store._id, { ikiguziDelivery: true });
+    expect((await request(app).get(`/api/orders/${id}`).set(as("vendor"))).body.order.canUseIkiguziDelivery).toBe(true);
+    // Nobody but the seller: not an admin, not a delivery person, not another store.
+    for (const who of ["admin", "riderA", "buyer"]) expect([401, 403]).toContain((await handOff(who)).status);
+    const rival = await User.create({ Fullname: "Rival Shop", companyName: "Rival Shop", email: "rival@example.com", password: "password123", phone: "0788000752", gender: "male", role: "vendor", isOnboarded: true });
+    tokens.rival = jwt.sign({ userId: rival._id }, secret);
+    expect((await handOff("rival")).status).toBe(409); // another seller: this isn't their order
+    expect(await methodOf(id)).toBe("STANDARD");
+
+    const done = await handOff("vendor");
+    expect([done.status, done.body.message]).toEqual([200, "Ikiguzi delivery people can now see and claim this order."]);
+    expect(await methodOf(id)).toBe("RIDER");
+    expect(await Delivery.countDocuments({ order: id, status: { $ne: "CANCELLED" } })).toBe(1);
+    // Once only: a second call changes nothing and creates nothing.
+    expect((await handOff("vendor")).status).toBe(409);
+    expect(await Delivery.countDocuments({ order: id })).toBe(1);
+    // The delivery fee the buyer paid is the delivery person's pay; the change is in the history.
+    const job = await Delivery.findOne({ order: id });
+    expect(job.fee).toBe(fee);
+    const OrderEvent = require("../../src/models/OrderEvent");
+    expect((await OrderEvent.findOne({ order: String(id), event: "DELIVERY_METHOD_CHANGED" }))?.actorRole).toBe("vendor");
+
+    // It now runs the normal delivery-person flow, and the delivery person earns exactly that fee.
+    await goOnline("riderA", NEAR_STORE);
+    expect((await request(app).post(`/api/rider/deliveries/${job._id}/accept`).set(as("riderA"))).status).toBe(200);
+    await readyUp(id);
+    expect((await collect(id)).status).toBe(200);
+    // After it left the store the delivery method can't change.
+    expect((await handOff("vendor")).status).toBe(409);
+    await request(app).patch(`/api/rider/deliveries/${job._id}/status`).set(as("riderA")).send({ status: "OUT_FOR_DELIVERY" });
+    const { deliveryOtp } = await Order.findById(id);
+    const delivered = await request(app).post(`/api/rider/deliveries/${job._id}/confirm`).set(as("riderA")).send({ code: deliveryOtp });
+    expect([delivered.status, delivered.body.earned, delivered.body.settlement]).toEqual([200, fee, "SETTLED"]);
+    expect((await VendorWallet.findOne({ vendor: riderA._id })).availableBalance).toBe(fee);
+  });
+
+  test("handing an order over is refused when the buyer's address can't be placed, and is never done automatically", async () => {
+    const store = await storeOf();
+    await setDelivery("vendor", store._id, { ikiguziDelivery: false });
+    // An address with no pin; the map search is off in tests, so it can't be placed either.
+    const { lat, lng, ...typed } = order.shippingAddress;
+    const bought = await request(app).post("/api/orders/direct-checkout").set(as("buyer")).send({ ...order, shippingAddress: typed, items: [{ productId: String(product._id), quantity: 1 }] });
+    const id = bought.body.order.id;
+    await request(app).post("/api/payments/pay").set(as("buyer")).send({ orderId: id, phoneNumber: "0788123456" });
+    await preparing(id);
+    await setDelivery("vendor", store._id, { ikiguziDelivery: true });
+    // Turning the store's switch on never converts an order that was already seller delivery.
+    expect(await methodOf(id)).toBe("STANDARD");
+    expect(await Delivery.countDocuments({ order: id })).toBe(0);
+    const res = await request(app).post(`/api/orders/vendor/${id}/ikiguzi-delivery`).set(as("vendor")).send({});
+    expect(res.status).toBe(409);
+    expect(res.body.message).toMatch(/can't be placed on the map/);
+    expect(await methodOf(id)).toBe("STANDARD");
   });
 });

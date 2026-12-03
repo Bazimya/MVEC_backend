@@ -155,35 +155,53 @@ async function createForOrder(order, vendorIds, { ready = true, minVehicle } = {
   const created = [];
   const vehicle = cfg.readVehicle(minVehicle) || "BICYCLE";
   const drop = order.shippingAddress?.lat != null ? { lat: order.shippingAddress.lat, lng: order.shippingAddress.lng } : null;
-  for (const parcel of order.shippingBreakdown || []) {
+  for (const parcel of [...(order.shippingBreakdown || [])]) {
     if (parcel.method !== "RIDER" || !vendorIds.includes(idOf(parcel.vendor)) || !drop) continue;
-    const existing = await Delivery.findOne({ order: order._id, vendor: idOf(parcel.vendor), status: { $ne: "CANCELLED" } });
+    const vendorId = idOf(parcel.vendor);
+    const existing = await Delivery.findOne({ order: order._id, vendor: vendorId, status: { $ne: "CANCELLED" } });
     if (existing) {
       if (ready && !existing.readyAt) await markReady(existing);
       continue;
     }
     const store = parcel.store ? await Store.findById(parcel.store).lean() : null;
     if (store?.pickupLat == null) continue;
+    // The seller's decision is checked again here: if they have since switched Ikiguzi delivery off,
+    // this parcel is theirs to deliver, not offered to delivery people.
+    if (store.riderDelivery === false || store.riderDelivery === 0) {
+      await switchParcelToSeller(order, vendorId, { event: "DELIVERY_METHOD_CHANGED", reason: "Ikiguzi delivery was switched off for this store" });
+      continue;
+    }
     const { km } = cfg.quote({ lat: store.pickupLat, lng: store.pickupLng }, drop);
-    const delivery = await Delivery.create({
-      order: order._id,
-      vendor: idOf(parcel.vendor),
-      store: idOf(store),
-      pickupLat: store.pickupLat,
-      pickupLng: store.pickupLng,
-      pickupName: store.storeName,
-      pickupAddress: store.businessAddress || store.address?.street || "",
-      dropLat: drop.lat,
-      dropLng: drop.lng,
-      dropAddress: addressLine(order.shippingAddress),
-      distanceKm: km,
-      fee: Number(parcel.fee) || 0,
-      minVehicle: vehicle,
-      readyAt: ready ? new Date() : null,
-      history: [ready
-        ? { status: "READY_FOR_SHIPMENT", at: new Date(), note: "Ready at the store" }
-        : { status: "READY_FOR_PICKUP", at: new Date(), note: "The seller accepted it: open to delivery people" }],
-    });
+    let delivery;
+    try {
+      delivery = await Delivery.create({
+        order: order._id,
+        vendor: vendorId,
+        store: idOf(store),
+        // One live job per parcel: a second create for the same parcel is refused by the database.
+        jobKey: `${idOf(order)}:${vendorId}`,
+        pickupLat: store.pickupLat,
+        pickupLng: store.pickupLng,
+        pickupName: store.storeName,
+        pickupAddress: store.businessAddress || store.address?.street || "",
+        dropLat: drop.lat,
+        dropLng: drop.lng,
+        dropAddress: addressLine(order.shippingAddress),
+        distanceKm: km,
+        fee: Number(parcel.fee) || 0,
+        minVehicle: vehicle,
+        readyAt: ready ? new Date() : null,
+        history: [ready
+          ? { status: "READY_FOR_SHIPMENT", at: new Date(), note: "Ready at the store" }
+          : { status: "READY_FOR_PICKUP", at: new Date(), note: "The seller accepted it: open to delivery people" }],
+      });
+    } catch (error) {
+      if (error.code !== 11000) throw error;
+      // A concurrent accept created it first: use that one.
+      const first = await Delivery.findOne({ order: order._id, vendor: vendorId, status: { $ne: "CANCELLED" } });
+      if (first && ready && !first.readyAt) await markReady(first);
+      continue;
+    }
     created.push(delivery);
     await dispatch(delivery._id);
   }
@@ -496,6 +514,14 @@ async function setAvailability(user, body = {}) {
 const wasOffered = (delivery, userId) =>
   (delivery.offers || []).some((o) => idOf(o.rider) === userId) || (delivery.alerted || []).map(String).includes(userId);
 
+/** Of these jobs' stores, the ids that currently let Ikiguzi delivery people deliver. */
+async function storesUsingIkiguzi(jobs) {
+  const ids = [...new Set(jobs.map((d) => idOf(d.store)).filter(Boolean))];
+  if (!ids.length) return new Set();
+  const stores = await Store.find({ _id: { $in: ids } }).select("riderDelivery").lean();
+  return new Set(stores.filter((s) => s.riderDelivery !== false && s.riderDelivery !== 0).map((s) => idOf(s)));
+}
+
 /** Writes one assignment event (claimed, given back…) with the order it belongs to. */
 async function logAssignmentEvent(delivery, event, { actor, role, reason, from, to } = {}) {
   await events.log({
@@ -516,8 +542,9 @@ async function listAvailable(user) {
   const me = idOf(user);
   const busy = Boolean(await Delivery.findOne({ rider: me, status: { $in: cfg.ACTIVE } }).select("_id").lean());
   const open = await Delivery.find({ status: "READY_FOR_PICKUP", rider: null }).lean();
+  const allowed = await storesUsingIkiguzi(open);
   const eligible = open
-    .filter((d) => !(d.rejectedBy || []).map(String).includes(me) && cfg.canCarry(rider.vehicleType, d.minVehicle))
+    .filter((d) => allowed.has(idOf(d.store)) && !(d.rejectedBy || []).map(String).includes(me) && cfg.canCarry(rider.vehicleType, d.minVehicle))
     .map((d) => ({ d, km: rider.lat != null ? cfg.haversineKm(rider.lat, rider.lng, d.pickupLat, d.pickupLng) : null }))
     .sort((a, b) => (a.km ?? Infinity) - (b.km ?? Infinity));
   return {
@@ -547,13 +574,15 @@ async function offerFor(user, deliveryId) {
   if (delivery.status === "CANCELLED") throw httpError(410, "The buyer's order was cancelled, so this parcel isn't needed.", "OFFER_GONE");
   if (delivery.rider || delivery.status !== "READY_FOR_PICKUP") throw httpError(410, "Another rider already took this parcel.", "OFFER_GONE");
   if ((delivery.rejectedBy || []).map(String).includes(me)) throw httpError(410, "You turned this parcel down.", "OFFER_GONE");
-  const fits = cfg.canCarry(rider.vehicleType, delivery.minVehicle);
+  // A delivery person never sees a parcel their vehicle can't carry, nor one whose seller delivers it themselves.
+  if (!cfg.canCarry(rider.vehicleType, delivery.minVehicle)) throw httpError(403, `This parcel needs at least a ${cfg.VEHICLE_LABEL[delivery.minVehicle || "BICYCLE"].toLowerCase()}, and your registered vehicle can't carry it.`, "VEHICLE_TOO_SMALL");
+  if (!(await storesUsingIkiguzi([delivery])).has(idOf(delivery.store))) throw httpError(410, "The seller delivers this order themselves.", "OFFER_GONE");
   const busy = Boolean(await Delivery.findOne({ rider: me, status: { $in: cfg.ACTIVE } }).select("_id").lean());
   return {
     delivery: await serialize(delivery, { rider }),
     mine: false,
-    canTake: rider.status === "APPROVED" && fits && !busy,
-    tooSmall: !fits,
+    canTake: rider.status === "APPROVED" && !busy,
+    tooSmall: false,
     online: Boolean(rider.isOnline),
   };
 }
@@ -570,6 +599,9 @@ async function accept(user, deliveryId) {
   // The vehicle must fit: enforced here and again inside the update below.
   if (!cfg.canCarry(rider.vehicleType, current.minVehicle)) {
     throw httpError(403, `This parcel needs at least a ${cfg.VEHICLE_LABEL[current.minVehicle || "BICYCLE"].toLowerCase()}. Your registered vehicle is a ${cfg.VEHICLE_LABEL[rider.vehicleType].toLowerCase()}.`, "VEHICLE_TOO_SMALL");
+  }
+  if (current.status === "READY_FOR_PICKUP" && !(await storesUsingIkiguzi([current])).has(idOf(current.store))) {
+    throw httpError(410, "The seller delivers this order themselves.", "OFFER_GONE");
   }
   if ((current.rejectedBy || []).map(String).includes(me)) throw httpError(409, "You gave this parcel up, so it isn't offered to you again.", "OFFER_GONE");
   const now = new Date();
@@ -1182,6 +1214,7 @@ async function cancelForOrder(orderId) {
       notifications.notify(delivery.rider, { type: "DELIVERY", title: "Delivery cancelled", message: `The order for ${delivery.pickupName} was cancelled. Don't collect it.`, link: "/delivery" }).catch(() => {});
     }
     delivery.status = "CANCELLED";
+    delivery.jobKey = null;
     delivery.history = withHistory(delivery, "CANCELLED", "The order was cancelled");
     await delivery.save();
   }
@@ -1212,35 +1245,116 @@ async function checkUnclaimed(now = new Date()) {
  * and the parcel becomes the seller's own delivery (its fee goes to the seller
  * at hand-over, which the buyer's code confirms as usual).
  */
-async function sellerDelivers(vendorIds, orderId) {
+async function sellerDelivers(vendorIds, orderId, { actor, reason } = {}) {
   const order = await Order.findById(orderId);
   if (!order) throw httpError(404, "Order not found.");
   const ids = vendorIds.map(String);
-  const parcels = [...(order.shippingBreakdown || [])];
-  const at = parcels.findIndex((p) => p.method === "RIDER" && ids.includes(idOf(p.vendor)));
-  const parcel = parcels[at];
+  const parcel = (order.shippingBreakdown || []).find((p) => p.method === "RIDER" && ids.includes(idOf(p.vendor)));
   if (!parcel) throw httpError(409, "This parcel isn't waiting for an Ikiguzi rider.");
-  const vendorId = idOf(parcel.vendor);
+  await switchParcelToSeller(order, idOf(parcel.vendor), { actor, role: actor?.role, event: "DELIVERY_METHOD_CHANGED", reason: reason || "The seller delivers this parcel itself" });
+  return { order };
+}
+
+/**
+ * The parcel becomes the seller's own delivery. Only while no delivery person has claimed it:
+ * the open job is withdrawn with a conditional update, so a claim that lands first wins and this
+ * refuses. The delivery fee stays what the buyer paid; it now goes to the seller at hand-over.
+ */
+async function switchParcelToSeller(order, vendorId, { actor, role, event, reason } = {}) {
   const delivery = await Delivery.findOne({ order: order._id, vendor: vendorId, status: { $ne: "CANCELLED" } });
-  if (delivery?.rider || (delivery && delivery.status !== "READY_FOR_PICKUP")) {
-    throw httpError(409, "A rider has already accepted this parcel. Ask Ikiguzi support if they can't come.", "RIDER_ASSIGNED");
-  }
   if (delivery) {
-    delivery.status = "CANCELLED";
-    delivery.history = withHistory(delivery, "CANCELLED", "The seller delivers it");
-    await delivery.save();
+    const withdrawn = await Delivery.updateOne(
+      { _id: delivery._id, status: "READY_FOR_PICKUP", rider: null },
+      { $set: { status: "CANCELLED", jobKey: null, history: withHistory(delivery, "CANCELLED", reason || "The seller delivers it") } },
+    );
+    if (!withdrawn.modifiedCount) {
+      throw httpError(409, "A delivery person has already accepted this parcel. Ask Ikiguzi support if they can't come.", "RIDER_ASSIGNED");
+    }
   }
+  const parcels = [...(order.shippingBreakdown || [])];
+  const at = parcels.findIndex((p) => idOf(p.vendor) === String(vendorId) && p.method === "RIDER");
+  if (at === -1) return order;
+  const parcel = parcels[at];
   parcels[at] = { ...parcel, method: "STANDARD", source: "seller", eta: "The seller delivers it", zoneName: "Seller delivery" };
   order.shippingBreakdown = parcels;
   await order.save();
   socketService.emitOrderStatusUpdate(order);
+  await events.log({ order, delivery, event: event || "DELIVERY_METHOD_CHANGED", from: "RIDER", to: "SELLER", actor, role: role || (actor ? undefined : "system"), reason });
   notifications.notify(order.user, {
     type: "DELIVERY",
     title: `${parcel.storeName || "The seller"} is delivering your parcel`,
     message: "Give the seller your 6-digit delivery code only when you have the parcel in hand.",
     link: `/orders/${idOf(order)}`,
   }).catch(() => {});
-  return { order };
+  return order;
+}
+
+/**
+ * The seller turned Ikiguzi delivery off for a store: every open job of that store that no
+ * delivery person has claimed goes back to the seller. Jobs already claimed stay with the
+ * delivery person who took them (they set off on the strength of it).
+ */
+async function withdrawOpenJobs(storeId, vendorId, actor) {
+  const open = await Delivery.find({ store: idOf(storeId), status: "READY_FOR_PICKUP", rider: null }).select("order").lean();
+  let withdrawn = 0;
+  for (const job of open) {
+    try {
+      await sellerDelivers([idOf(vendorId)], job.order, { actor, reason: "The seller switched Ikiguzi delivery off for this store" });
+      withdrawn += 1;
+    } catch (error) {
+      if (error.code !== "RIDER_ASSIGNED") console.error("[Delivery withdraw] failed:", error.message);
+    }
+  }
+  const claimed = await Delivery.countDocuments({ store: idOf(storeId), status: { $in: cfg.ACTIVE } });
+  return { withdrawn, keptWithDeliveryPeople: claimed };
+}
+
+/**
+ * Recovery for an order the buyer paid for as seller delivery that the seller now wants Ikiguzi
+ * delivery people to deliver. Never automatic: only the seller can ask, only while the parcel is
+ * still with them, only if the store has a pickup pin and Ikiguzi delivery on, and only if the buyer's
+ * address can be placed on the map. The fee the buyer paid stays as it was (it becomes the delivery
+ * person's pay); the change is recorded in the order's history.
+ */
+async function useIkiguziDelivery({ actor, vendorIds, orderId, minVehicle }) {
+  const order = await Order.findById(orderId);
+  if (!order) throw httpError(404, "Order not found.");
+  const ids = vendorIds.map(String);
+  const parcels = [...(order.shippingBreakdown || [])];
+  const at = parcels.findIndex((p) => ids.includes(idOf(p.vendor)) && !["RIDER", "PICKUP"].includes(p.method));
+  if (at === -1) {
+    throw httpError(409, parcels.some((p) => ids.includes(idOf(p.vendor)) && p.method === "RIDER") ? "This order is already open to Ikiguzi delivery people." : "This order can't be delivered by Ikiguzi delivery people (the buyer collects it, or it isn't yours).", "NOT_APPLICABLE");
+  }
+  if (order.paymentStatus !== "PAID") throw httpError(409, "Only a paid order can be handed to delivery people.", "NOT_PAID");
+  if (order.shippingMethod === "PICKUP") throw httpError(409, "The buyer collects this order.", "NOT_APPLICABLE");
+  if (["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED", "COMPLETED", "CANCELLED", "REFUNDED", "RETURNED", "FAILED"].includes(order.orderStatus)) {
+    throw httpError(409, "This order has already left the store or is closed, so its delivery can't change.", "TOO_LATE");
+  }
+  const parcel = parcels[at];
+  const vendorId = idOf(parcel.vendor);
+  const store = parcel.store ? await Store.findById(parcel.store).lean() : null;
+  if (!store || store.pickupLat == null) throw httpError(409, "Set the store's pickup location first (Stores), so delivery people know where to collect.", "NO_PICKUP_PIN");
+  if (store.riderDelivery === false || store.riderDelivery === 0) throw httpError(409, "Switch on Ikiguzi delivery workers for this store first (Delivery & Settlement).", "DELIVERY_OFF");
+  let drop = order.shippingAddress?.lat != null ? { lat: order.shippingAddress.lat, lng: order.shippingAddress.lng } : null;
+  if (!drop) {
+    const placed = await require("./geocode.service").approximate(order.shippingAddress?.toObject?.() || order.shippingAddress || {});
+    if (!placed) throw httpError(409, "The buyer's address can't be placed on the map, so a delivery person couldn't find it. This order stays with you.", "NO_BUYER_PIN");
+    drop = { lat: placed.lat, lng: placed.lng };
+    order.shippingAddress = { ...(order.shippingAddress?.toObject?.() || order.shippingAddress || {}), lat: drop.lat, lng: drop.lng };
+  }
+  if (!cfg.quote({ lat: store.pickupLat, lng: store.pickupLng }, drop).withinRange) {
+    throw httpError(409, "The buyer is too far from this store for Ikiguzi delivery. This order stays with you.", "OUT_OF_RANGE");
+  }
+  parcels[at] = { ...parcel, method: "RIDER", source: "rider", eta: "Today, by an Ikiguzi rider", zoneName: "Ikiguzi rider" };
+  order.shippingBreakdown = parcels;
+  await order.save();
+  await events.record({ order, event: "DELIVERY_METHOD_CHANGED", from: "SELLER", to: "RIDER", actor, role: actor?.role, reason: "The seller handed this order to Ikiguzi delivery people" });
+  // Already prepared and packaged: ready for pickup now; otherwise open while it is being prepared.
+  const ready = order.orderStatus === "READY_FOR_SHIPMENT";
+  const accepted = Boolean(order.acceptedAt) || ["PROCESSING", "READY_FOR_SHIPMENT"].includes(order.orderStatus);
+  if (accepted) await createForOrder(order, [vendorId], { ready, minVehicle });
+  socketService.emitOrderStatusUpdate(order);
+  return { order, message: accepted ? "Ikiguzi delivery people can now see and claim this order." : "This order will be offered to Ikiguzi delivery people as soon as you accept it." };
 }
 
 /**
@@ -1297,5 +1411,5 @@ module.exports = {
   checkUnclaimed, sellerDelivers,
   register, profile, updateLocation, setAvailability, listAvailable, active, offerFor, accept, reject, release, updateStatus, confirm, history, stats, wallet,
   listRiders, reviewRider, adminRelease,
-  intervene, verifyPickup, settleDelivery, retrySettlements, followOrder, handBack, setMinVehicle, vendorParcel, ensurePickupCode, logAssignmentEvent, serialize, parcelStage,
+  withdrawOpenJobs, useIkiguziDelivery, switchParcelToSeller, intervene, verifyPickup, settleDelivery, retrySettlements, followOrder, handBack, setMinVehicle, vendorParcel, ensurePickupCode, logAssignmentEvent, serialize, parcelStage,
 };

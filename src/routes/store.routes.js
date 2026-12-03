@@ -49,6 +49,7 @@ router.get("/mine", authorize("vendor"), getMyStore);        // all stores + pri
 router.put("/mine", authorize("vendor"), checkStaffPermission("canManageSettings"), brandingGuard, updateMyStore);     // primary store (legacy)
 router.get("/mine/:id", authorize("vendor"), getMyStoreById);
 router.put("/mine/:id", authorize("vendor"), checkStaffPermission("canManageSettings"), brandingGuard, updateMyStoreById);
+router.put("/mine/:id/delivery", authorize("vendor"), checkStaffPermission("canManageSettings"), require("../controllers/store.controller").setDeliveryOption);
 router.patch("/mine/:id/primary", authorize("vendor"), checkStaffPermission("canManageSettings"), setPrimaryStore);
 router.delete("/mine/:id", authorize("vendor"), checkStaffPermission("canManageSettings"), deleteMyStore);
 

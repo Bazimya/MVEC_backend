@@ -160,4 +160,11 @@ describe("Step 5: Authentication & Authorization (RBAC) Suite", () => {
       expect(res.statusCode).not.toBe(403);
     });
   });
+
+  it("/api/auth/me says the account has a password, without ever sending it", async () => {
+    const res = await request(app).get("/api/auth/me").set("Authorization", `Bearer ${buyerToken}`);
+    expect(res.status).toBe(200);
+    expect(res.body.user.hasPassword).toBe(true);
+    expect(res.body.user.password).toBe(undefined);
+  });
 });

@@ -82,6 +82,8 @@ module.exports = [
       releaseReason: str({ len: 300 }),
       // The seller was told once that the rider is close.
       arrivingAlertedAt: date(),
+      // "<orderId>:<sellerId>" while the job is live, null once cancelled. Unique: one live job per parcel.
+      jobKey: str({ len: 60, unique: true }),
     },
   },
   {

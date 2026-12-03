@@ -74,6 +74,13 @@ router.post(
   limits.verifyCode,
   require("../controllers/order.controller").verifyPickupCode,
 );
+// The seller lets Ikiguzi delivery workers deliver an order it was going to deliver itself.
+router.post(
+  "/vendor/:id/ikiguzi-delivery",
+  authorize("vendor", "supplier"),
+  sellerOrders("canManageOrders"),
+  require("../controllers/order.controller").useIkiguziDelivery,
+);
 // The seller changes the smallest vehicle the order needs (before collection).
 router.patch(
   "/vendor/:id/vehicle",

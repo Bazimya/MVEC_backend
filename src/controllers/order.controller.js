@@ -201,6 +201,7 @@ exports.getOrderById = async (req, res) => {
       // Admins never see the buyer's delivery code; buyers see it only once it is theirs to give.
       if (isAdmin || !buyerCodeVisible(order)) body = withoutCode(body);
       await withTimeline(body, order, isAdmin ? "admin" : "buyer", { events, parcels: isAdmin ? parcels : parcels.map(buyerParcel) });
+      if (isAdmin) body.deliveryNote = await deliveryNoteFor(order);
       body.history = await orderEvents.historyFor(events, isAdmin ? "admin" : "buyer");
       return res.status(200).json({ order: body });
     }
@@ -215,6 +216,8 @@ exports.getOrderById = async (req, res) => {
     await withTimeline(vendorView, order, "vendor", { events, parcels: await parcelsOf(order._id, { forVendors: mineIds }) });
     vendorView.history = await orderEvents.historyFor(events, "vendor");
     vendorView.nextSteps = sellerNextStatuses(order);
+    vendorView.deliveryNote = await deliveryNoteFor(order);
+    vendorView.canUseIkiguziDelivery = await ikiguziDeliveryOffer(order);
     return res.status(200).json({ order: vendorView });
   } catch (error) {
     return res.status(500).json({ message: error.message });
@@ -302,6 +305,29 @@ function buyerCodeVisible(order) {
 const withoutCode = (body) => { const out = { ...body }; delete out.deliveryOtp; delete out.deliveryOtpAttempts; return out; };
 const asJson = (order) => (typeof order.toJSON === "function" ? order.toJSON() : { ...order });
 
+const Store = require("../models/Store");
+
+/**
+ * Why delivery people can't see an order's parcel, for the seller and the admin: the parcel is the
+ * seller's own delivery (not an Ikiguzi delivery person's). Null when delivery people can have it.
+ */
+async function deliveryNoteFor(order) {
+  if (["DELIVERED", "COMPLETED", "CANCELLED", "REFUNDED", "RETURNED", "FAILED"].includes(order.orderStatus)) return null;
+  if (order.shippingMethod === "PICKUP") return null;
+  const own = (order.shippingBreakdown || []).filter((p) => p.method && !["RIDER", "PICKUP"].includes(p.method));
+  if (!own.length) return null;
+  const reasons = new Set();
+  for (const parcel of own) {
+    const store = parcel.store ? await Store.findById(parcel.store).select("storeName pickupLat riderDelivery").lean() : null;
+    const name = store?.storeName || parcel.storeName || "The store";
+    if (!store || store.pickupLat == null) reasons.add(`${name} has no pickup pin on the map (set it under Stores)`);
+    else if (!store.riderDelivery) reasons.add(`Ikiguzi delivery is switched off for ${name} (turn it on under Stores)`);
+    else if (order.shippingAddress?.lat == null) reasons.add("the buyer's address had no place on the map when it was placed");
+    else reasons.add("it was placed as the seller's own delivery (Ikiguzi delivery was off for the store, or the buyer was out of range, at that time)");
+  }
+  return `Ikiguzi delivery people can't see this order because ${[...reasons].join("; ")}. The seller delivers it and confirms with the buyer's code. How an order is delivered is fixed when it is placed, so store changes apply to new orders.`;
+}
+
 /** The parcel summary (no codes) for the people who may see who carries what. */
 async function parcelsOf(orderId, { forVendors } = {}) {
   const filter = { order: String(orderId), status: { $ne: "CANCELLED" } };
@@ -315,6 +341,29 @@ async function parcelsOf(orderId, { forVendors } = {}) {
 /** The buyer sees who is bringing the parcel, not their phone or plate. */
 const buyerParcel = (p) => ({ ...p, rider: p.rider ? { name: p.rider.name, vehicle: p.rider.vehicle } : null });
 
+/** Who delivers the order, from its parcels: Ikiguzi delivery workers, the seller, or the buyer collecting. */
+function deliveredByOf(order) {
+  const methods = new Set((order.shippingBreakdown || []).map((p) => p.method).filter(Boolean));
+  if (order.shippingMethod === "PICKUP" || (methods.size === 1 && methods.has("PICKUP"))) return { mode: "PICKUP", label: "Buyer collects it" };
+  if (!methods.size) return { mode: null, label: "" };
+  const rider = [...methods].some((m) => m === "RIDER");
+  const seller = [...methods].some((m) => m !== "RIDER" && m !== "PICKUP");
+  if (rider && seller) return { mode: "MIXED", label: "Ikiguzi delivery worker and the seller" };
+  return rider ? { mode: "IKIGUZI", label: "Ikiguzi delivery worker" } : { mode: "SELLER", label: "The seller delivers it" };
+}
+
+/** Whether the seller may hand this order to Ikiguzi delivery workers now (the action itself re-checks everything). */
+async function ikiguziDeliveryOffer(order) {
+  if (order.paymentStatus !== "PAID" || order.shippingMethod === "PICKUP") return false;
+  if (["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED", "COMPLETED", "CANCELLED", "REFUNDED", "RETURNED", "FAILED"].includes(order.orderStatus)) return false;
+  for (const parcel of order.shippingBreakdown || []) {
+    if (!parcel.method || ["RIDER", "PICKUP"].includes(parcel.method)) continue;
+    const store = parcel.store ? await Store.findById(parcel.store).select("pickupLat riderDelivery").lean() : null;
+    if (store && store.pickupLat != null && store.riderDelivery !== false && store.riderDelivery !== 0) return true;
+  }
+  return false;
+}
+
 /** Adds `timeline` (and `deliveries`) to a plain order body. `view` is buyer | vendor | admin. */
 async function withTimeline(body, order, view, { events, parcels } = {}) {
   const evs = events || (await orderEvents.eventsFor(order._id));
@@ -322,6 +371,7 @@ async function withTimeline(body, order, view, { events, parcels } = {}) {
   const single = mine.length === 1 ? await Delivery.findById(mine[0].id).lean() : null;
   body.timeline = orderEvents.stagesFor(order, { delivery: single, events: evs });
   body.deliveries = mine;
+  body.deliveredBy = deliveredByOf(order);
   body.vehicleRequirement = mine[0]?.minVehicle || null;
   return body;
 }
@@ -497,6 +547,9 @@ async function advanceFulfilment({ order, status, actor, sellerIds = handover.ve
     if (order.acceptedAt || current > idx("CONFIRMED")) {
       if (!(shared && riderParcels.length)) throw already(order.acceptedAt ? "accepted" : String(order.orderStatus).toLowerCase().replace(/_/g, " "));
     } else {
+      // Accepting is claimed in the database, so two requests at once (a double tap, a retry) can't both do it.
+      const claimed = await Order.updateOne({ _id: order._id, acceptedAt: null }, { $set: { acceptedAt: now, orderStatus: "CONFIRMED" } });
+      if (!claimed.modifiedCount) throw already("accepted");
       order.acceptedAt = now;
       order.orderStatus = "CONFIRMED";
       event = "ACCEPTED"; progress = "ACCEPTED";
@@ -633,6 +686,19 @@ exports.verifyPickupCode = async (req, res) => {
     if (!orm.isValidObjectId(req.params.id)) return res.status(400).json({ message: "A valid order ID is required." });
     const result = await deliveryService.verifyPickup({ actor: req.user, vendorIds: sellerIdsOf(req), orderId: req.params.id, code: req.body?.code });
     return res.status(200).json(result);
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// @desc    The seller hands an order it was going to deliver itself to Ikiguzi delivery workers
+// @route   POST /api/orders/vendor/:id/ikiguzi-delivery
+// @access  Private (Vendor, Supplier). Never automatic, never by an admin.
+exports.useIkiguziDelivery = async (req, res) => {
+  try {
+    if (!orm.isValidObjectId(req.params.id)) return res.status(400).json({ message: "A valid order ID is required." });
+    const result = await deliveryService.useIkiguziDelivery({ actor: req.user, vendorIds: sellerIdsOf(req), orderId: req.params.id, minVehicle: req.body?.minVehicle });
+    return res.status(200).json({ message: result.message });
   } catch (error) {
     return sendError(res, error);
   }

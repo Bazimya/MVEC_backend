@@ -114,6 +114,12 @@ This is KitchenLink's delivery-worker model, with one job per seller parcel.
 - Riders pick one of Rwanda's 30 districts (`riders.district/province`, `PATCH /api/rider/area`, `config/rwandaLocations.js`). Offers still go by live GPS.
 - Products sent to clients carry `bulkSeller: true` when the seller is a supplier account (product.controller `plain`).
 
+## Messages (`/api/conversations`, `services/contacts.service.js`)
+
+- Businesses (vendors, suppliers, Ikiguzi) are public: anyone may find them; their phone and email stay private. Buyers and delivery people are found only by someone dealing with them (a seller's customers, a shared parcel); admins find everyone. `GET /contacts?q=&type=&browse=1` (without `browse`, a `q` under 2 letters returns nothing, as older apps expect) and `GET /contacts/:userId` (the profile card) follow those rules; `tests/integration/contacts.test.js` covers them.
+- Your own messages never count as unread.
+- `updateMany` with `$addToSet`/`$push`/`$pull` updates row by row in `database/mongoose-compat/model.js`: a bulk UPDATE used to replace the whole array.
+
 ## Conventions
 
 - Errors are `{ message }` in plain words people can act on (`middleware/friendlyErrors.js` adds a support reference to 5xx errors).
