@@ -232,8 +232,14 @@ describe("affiliate flow", () => {
       .patch(`/api/orders/${order._id}/deliver`)
       .set("Authorization", `Bearer ${token(user)}`)
       .send({ deliveryOtp: otp === undefined ? order.deliveryOtp : otp });
-  const setStatus = (order, user, status) =>
+  const step = (order, user, status) =>
     request(app).patch(`/api/orders/${order._id}/status`).set("Authorization", `Bearer ${token(user)}`).send({ status });
+  // The seller walks its steps in order; shipping comes after accepted, preparing, prepared, packaged and ready.
+  const setStatus = async (order, user, status) => {
+    if (status !== "SHIPPED") return step(order, user, status);
+    for (const s of ["ACCEPTED", "PROCESSING", "PREPARED", "PACKAGED", "READY_FOR_SHIPMENT"]) await step(order, user, s);
+    return step(order, user, "SHIPPED");
+  };
   const audit = () => ConversionAudit.findOne({});
   const wallet = () => AffiliateWallet.findOne({ affiliateUser: affA._id });
 
@@ -248,13 +254,14 @@ describe("affiliate flow", () => {
     assert.equal((await audit()).status, "PENDING");
     assert.equal((await wallet()).availableBalance, 0);
 
-    // not an authorized delivery workflow / wrong proof
+    // not an authorized delivery workflow / wrong proof (an admin never delivers: only the seller or delivery person)
     assert.equal((await deliver(order, buyer)).status, 403);
     assert.equal((await deliver(order, affA)).status, 403);
-    assert.equal((await deliver(order, admin, "000000")).status, 400);
+    assert.equal((await deliver(order, admin)).status, 403);
+    assert.equal((await deliver(order, vendor, "000000")).status, 400);
     assert.equal((await audit()).status, "PENDING");
 
-    const ok = await deliver(order, admin);
+    const ok = await deliver(order, vendor);
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     const a = await audit();
     assert.equal(a.status, "APPROVED");
@@ -264,7 +271,7 @@ describe("affiliate flow", () => {
     assert.equal(w.availableBalance, 500);
 
     // replayed delivery: rejected, nothing changes
-    assert.equal((await deliver(order, admin)).status, 400);
+    assert.equal((await deliver(order, vendor)).status, 400);
     assert.equal(await ConversionAudit.countDocuments(), 1);
     w = await wallet();
     assert.equal(w.availableBalance, 500);
@@ -306,7 +313,7 @@ describe("affiliate flow", () => {
     assert.equal((await setStatus(order, vendor, "CANCELLED")).status, 200);
     assert.equal((await audit()).status, "REVERSED");
     assert.equal((await wallet()).pendingBalance, 0);
-    assert.equal((await deliver(order, admin)).status, 400);
+    assert.equal((await deliver(order, vendor)).status, 400);
     const s = await orm.startSession();
     await s.withTransaction(() => financialService.approveAffiliateCommissionsForOrder({ orderId: order._id, session: s }));
     await s.endSession();
@@ -322,7 +329,7 @@ describe("affiliate flow", () => {
     const { order } = await promotedOrder();
     await pay(order);
     await attribution.reverseOrderCommission({ orderId: order._id, refundAmount: 75000, key: "dispute:2" });
-    assert.equal((await deliver(order, admin)).status, 200);
+    assert.equal((await deliver(order, vendor)).status, 200);
     const a = await audit();
     assert.equal(a.status, "APPROVED");
     assert.equal(a.reversedAmount, 250);
@@ -334,7 +341,7 @@ describe("affiliate flow", () => {
   test("refund after approval takes the commission back from the available balance once", async () => {
     const { order } = await promotedOrder();
     await pay(order);
-    await deliver(order, admin);
+    await deliver(order, vendor);
     assert.equal((await wallet()).availableBalance, 500);
     await attribution.reverseOrderCommission({ orderId: order._id, key: "refund:1" });
     await attribution.reverseOrderCommission({ orderId: order._id, key: "refund:1" });
@@ -343,7 +350,7 @@ describe("affiliate flow", () => {
     assert.equal(a.commissionEarned, 500, "original amount preserved");
     assert.equal(a.reversals.length, 1);
     assert.equal((await wallet()).availableBalance, 0);
-    assert.equal((await deliver(order, admin)).status, 400);
+    assert.equal((await deliver(order, vendor)).status, 400);
   });
 
   test("terminated links stop new referrals but keep history; other affiliates cannot touch them", async () => {
@@ -416,7 +423,7 @@ describe("affiliate flow", () => {
     assert.equal(links[0].clickCount, 1);
     assert.equal(links[0].conversionCount, 1);
     assert.equal(links[0].successfulCount, 0, "ordered but not delivered");
-    assert.equal((await deliver(order, admin)).status, 200);
+    assert.equal((await deliver(order, vendor)).status, 200);
     links = (await request(app).get("/api/affiliates/links").set("Authorization", `Bearer ${token(affA)}`)).body.data;
     assert.equal(links[0].successfulCount, 1);
   });
@@ -461,7 +468,7 @@ describe("affiliate flow", () => {
     assert.equal(s.netAmount, 100000 - 5000 - 10000, "seller pays its 10%");
     assert.equal((await wallet()).pendingBalance, 10500);
 
-    assert.equal((await deliver(order, admin)).status, 200);
+    assert.equal((await deliver(order, vendor)).status, 200);
     assert.equal((await wallet()).availableBalance, 10500);
     const escrow = await LedgerAccount.findOne({ accountType: "ESCROW_HOLDING" });
     assert.equal(Number(escrow.balance), 0, "escrow fully released: net + platform fee + seller-paid commission");

@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const User = require("../models/User");
 const auth = require("../controllers/auth.controller");
 const addresses = require("../controllers/address.controller");
 const wishlist = require("../controllers/wishlist.controller");
@@ -30,7 +31,10 @@ router.use(protect);
 
 router.get("/me", async (req, res) => {
   try {
-    const user = await auth.getAuthenticatedUserResponse(req.user);
+    // `protect` leaves the password hash out, which made every account look as if it
+    // had no password. Reload it so `hasPassword` is right; the hash is never sent.
+    const account = await User.findById(req.user._id).select("+isVendorStaff");
+    const user = await auth.getAuthenticatedUserResponse(account);
     return res.status(200).json({ user });
   } catch (error) {
     return res.status(500).json({ message: "Could not load the current account." });

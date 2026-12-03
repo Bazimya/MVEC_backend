@@ -66,6 +66,12 @@ describe("Suppliers sell published products to buyers", () => {
   });
 
   const as = (who) => ({ Authorization: `Bearer ${tokens[who]}` });
+  // The seller's steps go in order before an order can ship.
+  const readyUp = async (id) => {
+    for (const status of ["ACCEPTED", "PROCESSING", "PREPARED", "PACKAGED", "READY_FOR_SHIPMENT"]) {
+      expect((await request(app).patch("/api/orders/vendor/status").set(as("warehouse")).send({ orderId: id, status })).status).toBe(200);
+    }
+  };
   const publish = (body) => request(app).post(`/api/suppliers/me/products/${product._id}/publish`).set(as("supplierUser")).send(body);
 
   test("publishing moves units to a marketplace listing buyers can see in the supplier's shop", async () => {
@@ -119,6 +125,7 @@ describe("Suppliers sell published products to buyers", () => {
     expect((await request(app).get("/api/orders/vendor/orders").set(as("otherSupplier"))).body.orders.length).toBe(0);
     expect((await request(app).get("/api/orders/deliverable").set(as("otherSupplier"))).body.orders?.length || 0).toBe(0);
 
+    await readyUp(id);
     const shipped = await request(app).patch("/api/orders/vendor/status").set(as("warehouse")).send({ orderId: id, status: "SHIPPED" });
     expect(shipped.status).toBe(200);
     const { deliveryOtp } = await Order.findById(id);
@@ -153,6 +160,7 @@ describe("Suppliers sell published products to buyers", () => {
     expect(cancelled.status).toBe(200);
     expect((await Order.findById(toCancel)).orderStatus).toBe("CANCELLED");
 
+    await readyUp(toDeliver);
     await request(app).patch("/api/orders/vendor/status").set(as("warehouse")).send({ orderId: toDeliver, status: "SHIPPED" });
     const { deliveryOtp } = await Order.findById(toDeliver);
     expect((await request(app).patch(`/api/orders/${toDeliver}/deliver`).set(as("viewer")).send({ deliveryOtp })).status).toBe(403);

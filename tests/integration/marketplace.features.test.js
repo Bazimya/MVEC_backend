@@ -75,7 +75,9 @@ describe("Marketplace features", () => {
   };
   const pay = async (id) => expect((await request(app).post("/api/payments/pay").set(as("buyer")).send({ orderId: id, phoneNumber: "0788123456" })).body.status).toBe("SUCCESS");
   const deliver = async (id) => {
-    expect((await request(app).patch("/api/orders/vendor/status").set(as("seller")).send({ orderId: id, status: "SHIPPED" })).status).toBe(200);
+    for (const status of ["ACCEPTED", "PROCESSING", "PREPARED", "PACKAGED", "READY_FOR_SHIPMENT", "SHIPPED"]) {
+      expect((await request(app).patch("/api/orders/vendor/status").set(as("seller")).send({ orderId: id, status })).status).toBe(200);
+    }
     const { deliveryOtp } = await Order.findById(id);
     expect((await request(app).patch(`/api/orders/${id}/deliver`).set(as("seller")).send({ deliveryOtp })).status).toBe(200);
   };

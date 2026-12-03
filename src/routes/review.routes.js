@@ -1,10 +1,10 @@
 const express = require("express");
 const router = express.Router();
 const review = require("../controllers/review.controller");
-const { protect, authorize } = require("../middleware/auth.middleware");
+const { protect, authorize, optionalProtect } = require("../middleware/auth.middleware");
 
 // ─── PUBLIC ──────────────────────────────────────────────────────────────────
-router.get("/product/:productId", review.listProductReviews);
+router.get("/product/:productId", optionalProtect, review.listProductReviews);
 
 // ─── AUTHENTICATED ────────────────────────────────────────────────────────────
 router.use(protect);

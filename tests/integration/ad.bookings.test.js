@@ -372,7 +372,7 @@ describe("Home page ad bookings", () => {
 
   test("riders waiting for approval show in Needs your attention", async () => {
     const riderUser = await User.create({ Fullname: "New Rider", email: "r@example.com", password: "password123", phone: "0788000899", gender: "male", role: "delivery", isOnboarded: true });
-    await Rider.create({ user: riderUser._id, vehicleType: "MOTORBIKE", plateNumber: "RAB111A", status: "PENDING" });
+    await Rider.create({ user: riderUser._id, vehicleType: "MOTORCYCLE", plateNumber: "RAB111A", status: "PENDING" });
     const attention = await request(app).get("/api/admin/attention").set(as("admin"));
     const riders = attention.body.items.find((i) => i.key === "riders");
     expect([riders.count, riders.link]).toEqual([1, "/admin/riders"]);

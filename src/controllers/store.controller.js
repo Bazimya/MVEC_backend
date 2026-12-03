@@ -131,8 +131,14 @@ const applyStoreUpdates = async (store, body) => {
     updates.riderDelivery = Boolean(body.riderDelivery);
   }
 
+  const wasOn = store.riderDelivery !== false && store.riderDelivery !== 0;
   const updated = await Store.findByIdAndUpdate(store._id, updates, { new: true, runValidators: true });
   if (updated.isPrimary) await syncVendorProfile(updated.vendor, updates);
+  // Switching Ikiguzi delivery off takes effect straight away, whichever screen did it: open jobs
+  // nobody has claimed go back to the seller (claimed ones stay with the delivery person).
+  if (updates.riderDelivery === false && wasOn) {
+    updated.deliveryChange = await require("../services/delivery.service").withdrawOpenJobs(updated._id, updated.vendor);
+  }
   return updated;
 };
 
@@ -289,6 +295,31 @@ exports.updateMyStoreById = async (req, res) => {
   } catch (error) {
     const dup = duplicateNameMessage(error);
     if (dup) return res.status(409).json({ message: dup });
+    return res.status(error.statusCode || 500).json({ message: error.message });
+  }
+};
+
+// @desc    Who delivers a store's orders: Ikiguzi delivery workers (on) or the seller (off)
+// @route   PUT /api/stores/mine/:id/delivery   { ikiguziDelivery: boolean }
+// @access  Private (Vendor)
+// The seller's choice, enforced by the backend: it decides how new orders are priced and who may see
+// and claim their delivery jobs. Turning it on needs the store's pickup pin.
+exports.setDeliveryOption = async (req, res) => {
+  try {
+    const store = await findOwnedStore(req, req.params.id);
+    if (!store) return res.status(404).json({ message: "Store not found." });
+    if (typeof req.body?.ikiguziDelivery !== "boolean") return res.status(400).json({ message: "Say whether Ikiguzi delivery workers may deliver this store's orders (true or false)." });
+    const updated = await applyStoreUpdates(store, { riderDelivery: req.body.ikiguziDelivery });
+    const change = updated.deliveryChange || { withdrawn: 0, keptWithDeliveryPeople: 0 };
+    const on = updated.riderDelivery !== false && updated.riderDelivery !== 0;
+    return res.status(200).json({
+      message: on
+        ? `Ikiguzi delivery workers now deliver ${updated.storeName}'s new orders.`
+        : `You now deliver ${updated.storeName}'s orders yourself.${change.withdrawn ? ` ${change.withdrawn} open order${change.withdrawn === 1 ? " was" : "s were"} taken back from delivery workers.` : ""}${change.keptWithDeliveryPeople ? ` ${change.keptWithDeliveryPeople} already claimed by a delivery worker stay${change.keptWithDeliveryPeople === 1 ? "s" : ""} with them.` : ""}`,
+      store: { id: String(updated._id), storeName: updated.storeName, ikiguziDelivery: on, hasPickupPin: updated.pickupLat != null },
+      ...change,
+    });
+  } catch (error) {
     return res.status(error.statusCode || 500).json({ message: error.message });
   }
 };

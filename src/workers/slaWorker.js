@@ -203,6 +203,8 @@ exports.initBackgroundWorkers = () => {
     deliveries.expireStaleOffers().catch((error) => console.error("[Delivery dispatch] failed:", error.message));
     deliveries.checkLatePickups().catch((error) => console.error("[Late pickups] failed:", error.message));
     deliveries.checkUnclaimed().catch((error) => console.error("[Unclaimed parcels] failed:", error.message));
+    // Delivered parcels whose money didn't move are tried again.
+    deliveries.retrySettlements().catch((error) => console.error("[Settlement retry] failed:", error.message));
     // Buyers waiting for a product to come back or get cheaper.
     require("../services/alerts.service").check().catch((error) => console.error("[Alerts] failed:", error.message));
     // Released money for people who asked for it to be sent automatically.

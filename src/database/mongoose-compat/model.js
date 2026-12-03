@@ -691,6 +691,14 @@ function buildModel(name) {
   CompatModel.updateMany = (filter, update, opts = {}) => new Operation(entry, async (op) => {
     const transaction = await resolveTx(op._session || opts.session);
     const where = buildWhere(entry, filter);
+    // Array operators build on each row's own list. One bulk UPDATE has no current
+    // value to build on and would replace every list, so go row by row for these.
+    if (["$addToSet", "$push", "$pull"].some((k) => update && update[k])) {
+      const rows = await entry.Model.unscoped().findAll({ where, attributes: ["id"], transaction, raw: true });
+      let modifiedCount = 0;
+      for (const row of rows) modifiedCount += (await updateOneImpl(entry, { _id: row.id }, update, opts, op)).modified;
+      return { acknowledged: true, matchedCount: rows.length, modifiedCount };
+    }
     const { values } = updateAssignments(entry, update, null);
     if (!Object.keys(values).length) return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
     const matched = await entry.Model.unscoped().count({ where, transaction });

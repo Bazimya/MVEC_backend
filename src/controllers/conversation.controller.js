@@ -2,8 +2,9 @@ const Conversation = require("../models/Conversation");
 const Message = require("../models/Message");
 const User = require("../models/User");
 const socketService = require("../services/socket.service");
+const contacts = require("../services/contacts.service");
 
-const PARTICIPANT_FIELDS = "Fullname email companyName logoUrl role";
+const PARTICIPANT_FIELDS = "Fullname email companyName logoUrl avatarUrl role";
 
 // Notify every participant's personal socket room.
 function emitToParticipants(conversation, event, data) {
@@ -36,7 +37,7 @@ exports.createConversation = async (req, res) => {
     // Check if thread already exists between these 2 users
     let conversation = await Conversation.findOne({
       participants: { $all: [senderId, recipientId], $size: 2 },
-    }).populate("participants", "Fullname email companyName logoUrl role");
+    }).populate("participants", PARTICIPANT_FIELDS);
 
     if (!conversation) {
       conversation = await Conversation.create({
@@ -44,10 +45,7 @@ exports.createConversation = async (req, res) => {
         subject: subject || "",
       });
 
-      conversation = await conversation.populate(
-        "participants",
-        "Fullname email companyName logoUrl role"
-      );
+      conversation = await conversation.populate("participants", PARTICIPANT_FIELDS);
     }
 
     return res.status(200).json({ conversation });
@@ -71,6 +69,7 @@ exports.getConversations = async (req, res) => {
       {
         $match: {
           conversation: { $in: conversations.map((c) => c._id) },
+          sender: { $ne: req.user._id }, // your own messages are never "unread"
           readBy: { $ne: req.user._id },
         },
       },
@@ -79,6 +78,8 @@ exports.getConversations = async (req, res) => {
     const unreadById = new Map(unread.map((u) => [u._id.toString(), u.count]));
 
     return res.status(200).json({
+      // Which participant is "me": a store's staff chat as the store owner.
+      viewerId: req.user.id,
       conversations: conversations.map((c) => ({
         ...c.toJSON(),
         unreadCount: unreadById.get(c._id.toString()) || 0,
@@ -214,27 +215,30 @@ exports.markConversationRead = async (req, res) => {
   }
 };
 
-// @desc    Find businesses to start a conversation with
-// @route   GET /api/conversations/contacts?q=
+// @desc    Find people to start a conversation with
+// @route   GET /api/conversations/contacts?q=&type=&browse=1
 // @access  Private
-// Only business accounts (vendors, suppliers, Ikiguzi support) are searchable, so
-// buyers' personal details are never exposed through this endpoint.
+// Businesses are public; buyers and delivery people are only found by those
+// already dealing with them (services/contacts.service.js).
 exports.searchContacts = async (req, res) => {
   try {
-    const q = String(req.query.q || "").trim();
-    if (q.length < 2) {
-      return res.status(200).json({ contacts: [] });
-    }
-    const pattern = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-    const contacts = await User.find({
-      _id: { $ne: req.user._id },
-      role: { $in: ["vendor", "supplier", "super_admin"] },
-      $or: [{ Fullname: pattern }, { companyName: pattern }],
-    })
-      .select("Fullname companyName logoUrl role")
-      .limit(10);
+    const { q, type, browse } = req.query;
+    const found = await contacts.search(req.user, { q: String(q || ""), type: String(type || ""), browse: browse === "1" });
+    return res.status(200).json({ contacts: found });
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
+  }
+};
 
-    return res.status(200).json({ contacts });
+// @desc    The profile card of someone you can message
+// @route   GET /api/conversations/contacts/:userId
+// @access  Private
+exports.getContactProfile = async (req, res) => {
+  try {
+    if (!/^[a-f0-9]{24}$/i.test(String(req.params.userId))) return res.status(404).json({ message: "Profile not found." });
+    const profile = await contacts.profileFor(req.user, req.params.userId);
+    if (!profile) return res.status(404).json({ message: "Profile not found." });
+    return res.status(200).json({ profile });
   } catch (error) {
     return res.status(500).json({ message: error.message });
   }

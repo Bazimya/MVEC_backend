@@ -124,7 +124,12 @@ test("vendors cannot fake payment or delivery; fulfilment only moves forward", a
   const set = (body) => request(app).patch("/api/orders/vendor/status").set(auth(vendor)).send({ orderId: String(order._id), ...body });
   assert.equal((await set({ paymentStatus: "PAID" })).status, 400);
   assert.equal((await set({ status: "DELIVERED" })).status, 400);
-  assert.equal((await set({ status: "SHIPPED" })).status, 200);
+  // The seller's steps go in order: accepted, preparing, prepared, packaged, ready, then shipped.
+  assert.equal((await set({ status: "SHIPPED" })).status, 400, "cannot skip ahead");
+  assert.equal((await set({ status: "PREPARED" })).status, 400, "cannot skip ahead");
+  for (const status of ["ACCEPTED", "PROCESSING", "PREPARED", "PACKAGED", "READY_FOR_SHIPMENT", "SHIPPED"]) {
+    assert.equal((await set({ status })).status, 200, status);
+  }
   assert.equal((await set({ status: "PROCESSING" })).status, 400, "cannot move backward");
   assert.equal((await request(app).patch(`/api/orders/${order._id}/status`).set(auth(vendor)).send({ status: "COMPLETED" })).status, 400);
 
@@ -142,7 +147,7 @@ test("a vendor confirms its own delivery with the buyer's code; wrong codes lock
   const first = await deliver(vendor, order.deliveryOtp);
   assert.equal(first.status, 200, JSON.stringify(first.body));
   let fresh = await Order.findById(order._id);
-  assert.equal(fresh.orderStatus, "PROCESSING", "multi-vendor order is not complete yet");
+  assert.equal(fresh.orderStatus, "CONFIRMED", "multi-vendor order is not complete yet");
   assert.equal(await Settlement.countDocuments({ orderItemId: { $ne: null },  order: order._id, vendor: vendor._id, status: "RELEASED" }), 1);
   assert.equal(await Settlement.countDocuments({ orderItemId: { $ne: null },  order: order._id, vendor: vendorB._id, status: "HELD" }), 1);
 
@@ -150,7 +155,7 @@ test("a vendor confirms its own delivery with the buyer's code; wrong codes lock
   assert.equal((await deliver(vendorB, order.deliveryOtp)).status, 423, "locked after 5 wrong codes");
 
   const byAdmin = await request(app).patch(`/api/orders/${order._id}/deliver`).set(auth(admin)).send({ deliveryOtp: order.deliveryOtp });
-  assert.equal(byAdmin.status, 423, "the lock also applies to admins until support resets it");
+  assert.equal(byAdmin.status, 403, "an admin never confirms a delivery with the buyer's code; Ikiguzi uses the audited intervention");
   await Order.updateOne({ _id: order._id }, { deliveryOtpAttempts: 0 });
   assert.equal((await deliver(vendorB, order.deliveryOtp)).status, 200);
   fresh = await Order.findById(order._id);

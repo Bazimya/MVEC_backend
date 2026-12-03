@@ -14,7 +14,12 @@ async function notify(recipient, { type = "ORDER", title, message = "", referenc
   const recipientId = idOf(recipient);
   if (!recipientId) return;
   try {
-    await Notification.create({ recipient: recipientId, type, title, message, reference, link, channel: "IN_APP" });
+    const saved = await Notification.create({ recipient: recipientId, type, title, message, reference, link, channel: "IN_APP" });
+    // Tell the person's open pages at once (bell, sound, the delivery board), so nobody has to refresh.
+    // The poll every few seconds stays as the fallback when the socket is down.
+    require("./socket.service").emitToRoom(`user:${recipientId}`, "notification", {
+      id: idOf(saved), type, title, message, link, reference, createdAt: saved?.createdAt || new Date(),
+    });
   } catch (err) {
     console.error("Notification save failed:", err.message);
   }
@@ -183,6 +188,76 @@ module.exports = {
       link: orderLink(order),
       sms: sms ? { phone: order.recipient?.phone, text: `Ikiguzi: order ${order.orderNumber} ${text}.` } : undefined,
     });
+  },
+
+  // The seller's own steps, told to the buyer: accepted, prepared, packaged.
+  async orderProgress(order, step) {
+    const text = {
+      ACCEPTED: ["was accepted by the seller", "The seller will start preparing it now."],
+      PREPARING: ["is being prepared", "The seller is getting your items ready."],
+      PREPARED: ["is prepared", "Your items are ready. The seller is packaging them."],
+      PACKAGED: ["is packaged", "Your parcel is packed and waiting for a delivery person."],
+      READY_FOR_PICKUP: ["is ready for collection", "A delivery person will collect it from the seller."],
+    }[step];
+    if (!text) return;
+    await notify(order.user, { type: "ORDER", title: `Order ${order.orderNumber} ${text[0]}`, message: text[1], reference: order.orderNumber, link: orderLink(order) });
+  },
+
+  // A delivery person claimed the parcel: the buyer and the seller hear who.
+  async riderAssigned(order, delivery, { riderName, vehicleLabel }) {
+    await notify(order.user, {
+      type: "DELIVERY",
+      title: `A delivery person is on the way to the seller`,
+      message: `${riderName}${vehicleLabel ? ` (${vehicleLabel})` : ""} will collect order ${order.orderNumber}.`,
+      reference: order.orderNumber,
+      link: orderLink(order),
+    });
+    await notify(delivery.vendor, {
+      type: "DELIVERY",
+      title: `${riderName} is coming for order ${order.orderNumber}`,
+      message: `${vehicleLabel ? `${vehicleLabel}. ` : ""}They will show you a pickup code: enter it in the order to hand the parcel over.`,
+      reference: order.orderNumber,
+      link: `/vendor/orders/${idOf(order)}`,
+    });
+  },
+
+  // The seller entered the pickup code: the parcel is with the delivery person.
+  async pickupVerified(order, delivery, { riderName }) {
+    await notify(order.user, {
+      type: "DELIVERY",
+      title: `Order ${order.orderNumber} was collected`,
+      message: `${riderName || "The delivery person"} has your parcel and will set off soon.`,
+      reference: order.orderNumber,
+      link: orderLink(order),
+    });
+    await module.exports.adminAlert({ title: `Parcel collected: ${order.orderNumber}`, message: `${riderName || "A delivery person"} collected it from ${delivery.pickupName}; the pickup code was verified.`, link: `/admin/orders/${idOf(order)}` });
+  },
+
+  // The buyer's code worked: everyone concerned hears. (The seller's money has its own message.)
+  async deliveryVerified(order, delivery, { complete = true } = {}) {
+    // A finished order's "delivered" message to the buyer comes from orderDelivered, once the money is settled.
+    if (!complete) {
+      await notify(order.user, {
+        type: "DELIVERY",
+        title: `A parcel of order ${order.orderNumber} was delivered`,
+        message: `The parcel from ${delivery.pickupName} reached you. The order completes when the other sellers deliver.`,
+        reference: order.orderNumber,
+        link: orderLink(order),
+      });
+    }
+    await notify(delivery.vendor, {
+      type: "DELIVERY",
+      title: `Order ${order.orderNumber} was delivered`,
+      message: "The buyer's delivery code was verified.",
+      reference: order.orderNumber,
+      link: `/vendor/orders/${idOf(order)}`,
+    });
+    await module.exports.adminAlert({ title: `Delivered: ${order.orderNumber}`, message: "The buyer's code was verified.", link: `/admin/orders/${idOf(order)}` });
+  },
+
+  // Too many wrong codes, a failed settlement, a rider who couldn't continue: admins should look.
+  async deliveryException(order, { title, message }) {
+    await module.exports.adminAlert({ title, message: `${order.orderNumber}: ${message}`, link: `/admin/orders/${idOf(order)}` });
   },
 
   async orderDelivered(order, { complete, vendorIds = [], automatic = false } = {}) {

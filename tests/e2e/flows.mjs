@@ -128,9 +128,9 @@ export async function runFlows(base, { adminEmail, adminPassword }) {
 
   // ── Vendor fulfilment + payouts ──────────────────────────────────────────
   rec("vendor cannot deliver an MVEC-paid order", await A.call("PATCH", "/orders/vendor/status", { orderId: order1?.id, status: "DELIVERED" }), msg);
-  for (const s of ["READY_FOR_SHIPMENT", "SHIPPED"]) rec(`vendor A -> ${s}`, await A.call("PATCH", "/orders/vendor/status", { orderId: order1?.id, status: s }), (d) => ({ status: d?.order?.orderStatus }));
+  for (const s of ["ACCEPTED", "PROCESSING", "PREPARED", "PACKAGED", "READY_FOR_SHIPMENT", "SHIPPED"]) rec(`vendor A -> ${s}`, await A.call("PATCH", "/orders/vendor/status", { orderId: order1?.id, status: s }), (d) => ({ status: d?.order?.orderStatus }));
   const otp1 = (await BUY.call("GET", `/orders/${order1?.id}`)).data?.order?.deliveryOtp;
-  rec("delivery confirmed with buyer's code", await ADM.call("PATCH", `/orders/${order1?.id}/deliver`, { deliveryOtp: otp1 }), (d) => ({ status: d?.order?.orderStatus, error: d?.order ? undefined : d?.message }));
+  rec("delivery confirmed with buyer's code (by the seller; an admin never does this)", await A.call("PATCH", `/orders/${order1?.id}/deliver`, { deliveryOtp: otp1 }), (d) => ({ status: d?.order?.orderStatus, error: d?.order ? undefined : d?.message }));
   rec("vendor A balance", await A.call("GET", "/payouts/balance"), (d) => ({ available: d?.balance?.availableBalance, rate: d?.commissionRate, summary: d?.summary }));
   rec("payout below minimum", await A.call("POST", "/payouts/request", { amount: 500, payoutDetails: { accountName: "Alpha", accountNumber: "0788300001" } }), msg);
   const pay1 = await A.call("POST", "/payouts/request", { amount: 1000, payoutDetails: { accountName: "Alpha", accountNumber: "0788300001" } });

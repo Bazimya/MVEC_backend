@@ -19,6 +19,8 @@ router.get("/riders", rider.adminList);
 router.patch("/riders/:id", rider.adminReview);
 router.get("/deliveries", rider.adminDeliveries);
 router.post("/deliveries/:id/release", rider.adminRelease);
+// Exceptional intervention on an order's delivery: reason required, audited, never an ordinary status button.
+router.post("/orders/:id/intervene", rider.adminIntervene);
 
 // Operational settings: automatic release days, subscription program & prices.
 const settings = require("../services/platformSettings.service");

@@ -1,16 +1,18 @@
-// Ikiguzi riders deliver sellers' parcels, the way KitchenLink's delivery
-// workers deliver kitchens' orders:
+// Ikiguzi riders (delivery people) deliver sellers' parcels:
 //
-//   buyer pays → the seller marks the order preparing (or ready) → a delivery
-//   job per rider parcel, offered then to the nearest approved, online riders
-//   (first to accept wins), so a rider can head over while the seller packs it
-//   → the rider follows the seller's steps and is told when it's ready
-//   → picks it up (only once ready) → heads to the buyer → confirms with the
-//   buyer's code → the seller's money is released and the rider earns the fee.
+//   buyer pays → the seller ACCEPTS the order and names the smallest vehicle it
+//   needs → a delivery job per rider parcel is open to every approved rider
+//   whose vehicle can carry it (first to claim wins, enforced in the database),
+//   so one can head over while the seller prepares, prepares, packages it
+//   → the seller marks it ready: the claiming rider's card turns green and the
+//   rider gets a PICKUP CODE → the rider shows it, the seller types it in, and
+//   that alone confirms collection → the rider heads to the buyer → the buyer's
+//   DELIVERY CODE, typed by the rider, confirms delivery → money is settled.
 //
-// A rider who declines is never offered that parcel again; unanswered offers
-// expire and the parcel is offered again (dispatch tick). A rider going
-// offline before pickup hands the parcel back to the pool.
+// The two codes are separate (different purpose, storage and who may see them).
+// A rider who declines is never offered that parcel again. Before collection a
+// rider may give a parcel back, with a reason; after it only Ikiguzi can move it.
+const crypto = require("crypto");
 const orm = require("../database/orm");
 const Delivery = require("../models/Delivery");
 const Rider = require("../models/Rider");
@@ -22,6 +24,7 @@ const cfg = require("../config/delivery");
 const handover = require("./handover.service");
 const notifications = require("./notification.service");
 const socketService = require("./socket.service");
+const events = require("./orderEvents.service");
 
 const httpError = (statusCode, message, code) => Object.assign(new Error(message), { statusCode, code });
 const idOf = (v) => String(v?._id || v?.id || v || "");
@@ -33,57 +36,76 @@ const withHistory = (delivery, status, note) => [...(delivery.history || []), { 
 
 /* ----------------------------- serializing ----------------------------- */
 
-const SELLER_FLOW = ["CONFIRMED", "PROCESSING", "READY_FOR_SHIPMENT", "SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED"];
-const SELLER_STEP_TEXT = { CONFIRMED: "confirmed the order", PROCESSING: "is preparing the parcel" };
+const SELLER_STEP_TEXT = {
+  ACCEPTED: "accepted the order",
+  PROCESSING: "is preparing the parcel",
+  PREPARED: "has prepared the parcel",
+  PACKAGED: "has packaged the parcel",
+};
 
-/**
- * The parcel's whole story for the rider, from order placed to delivered:
- * [{ key, label, done, at }]. The seller's steps come from the order; ready
- * is this seller's own parcel.
- */
-function progressOf(delivery, order) {
-  const reached = SELLER_FLOW.indexOf(order?.orderStatus);
-  const ready = Boolean(delivery.readyAt);
-  const past = (step) => ready || reached >= SELLER_FLOW.indexOf(step);
-  const steps = [
-    { key: "PLACED", label: "Order placed", done: true, at: order?.createdAt || delivery.createdAt },
-    { key: "CONFIRMED", label: "Paid and confirmed", done: Boolean(order?.paidAt) || past("CONFIRMED"), at: order?.paidAt || null },
-    { key: "PROCESSING", label: "Seller preparing it", done: past("PROCESSING"), at: null },
-    { key: "READY_FOR_SHIPMENT", label: "Ready for pickup", done: ready, at: delivery.readyAt || null },
-    { key: "PICKED_UP", label: "Picked up", done: Boolean(delivery.pickedUpAt), at: delivery.pickedUpAt || null },
-    { key: "OUT_FOR_DELIVERY", label: "On the way to the buyer", done: ["OUT_FOR_DELIVERY", "DELIVERED"].includes(delivery.status), at: null },
-    { key: "DELIVERED", label: "Delivered", done: delivery.status === "DELIVERED", at: delivery.deliveredAt || null },
-  ];
-  // Times for steps the history recorded.
-  for (const h of delivery.history || []) {
-    const step = steps.find((x) => x.key === h.status && !x.at);
-    if (step) step.at = h.at;
-  }
-  return steps;
+/** Where one parcel is, in the words the screens use. */
+function parcelStage(delivery) {
+  if (delivery.status === "DELIVERED") return "DELIVERED";
+  if (delivery.status === "OUT_FOR_DELIVERY") return "ON_THE_WAY";
+  if (delivery.status === "PICKED_UP") return "COLLECTED";
+  if (delivery.status === "ASSIGNED") return delivery.readyAt ? "READY_FOR_PICKUP" : "CLAIMED";
+  return "AVAILABLE";
 }
 
 /**
- * What a rider sees. Before accepting, only the pickup area and the fee: the
- * buyer's name, phone and exact address appear once the parcel is theirs.
+ * The rider's pickup code, made when it's needed: the claiming rider, parcel
+ * ready, none yet (or the last one expired). Conditional, so two requests at
+ * once agree on one code. Returns { code, expiresAt } (nulls when none applies).
+ */
+async function ensurePickupCode(delivery) {
+  const now = new Date();
+  if (delivery.pickupCode && delivery.pickupCodeExpiresAt && new Date(delivery.pickupCodeExpiresAt) > now) {
+    return { code: delivery.pickupCode, expiresAt: delivery.pickupCodeExpiresAt };
+  }
+  const code = String(crypto.randomInt(100000, 1000000));
+  const expiresAt = new Date(now.getTime() + cfg.settings().pickupCodeHours * 3600 * 1000);
+  const made = await Delivery.updateOne(
+    { _id: idOf(delivery), status: "ASSIGNED", $or: [{ pickupCode: null }, { pickupCodeExpiresAt: { $lte: now } }] },
+    { $set: { pickupCode: code, pickupCodeExpiresAt: expiresAt } },
+  );
+  if (made.modifiedCount) return { code, expiresAt };
+  const latest = await Delivery.findById(idOf(delivery)).select("pickupCode pickupCodeExpiresAt status").lean();
+  return latest?.status === "ASSIGNED" && latest.pickupCode ? { code: latest.pickupCode, expiresAt: latest.pickupCodeExpiresAt } : { code: null, expiresAt: null };
+}
+
+/**
+ * What a rider sees. Product photographs are never part of it: only pickup and
+ * drop-off places, the order number, the vehicle needed, the fee and where the
+ * parcel stands. Before claiming, not even the product names: the buyer's name,
+ * phone, exact address and the item names appear once the parcel is theirs.
  */
 async function serialize(delivery, { rider = null, reveal = false, order = null } = {}) {
-  const o = order || (await Order.findById(delivery.order).select("orderNumber recipient customer items createdAt paidAt orderStatus").lean());
-  const mine = reveal && rider && idOf(delivery.rider) === idOf(rider.user);
+  const o = order || (await Order.findById(delivery.order).select("orderNumber recipient customer items createdAt paidAt orderStatus shippingMethod isDelivered deliveredAt shippedAt acceptedAt preparedAt packagedAt paymentStatus paymentMethod").lean());
+  const mine = Boolean(reveal && rider && idOf(delivery.rider) === idOf(rider.user));
   const ready = Boolean(delivery.readyAt);
   const items = (o?.items || []).filter((i) => idOf(i.vendor) === idOf(delivery.vendor));
   const here = rider?.lat != null ? { lat: rider.lat, lng: rider.lng } : null;
+  // The pickup code is for the claiming rider alone, and only while they have to show it.
+  const pickup = mine && ready && delivery.status === "ASSIGNED" ? await ensurePickupCode(delivery) : { code: null, expiresAt: null };
   return {
     id: idOf(delivery),
     orderId: idOf(delivery.order),
     orderNumber: o?.orderNumber || "",
     status: delivery.status,
     statusLabel: cfg.LABELS[delivery.status],
-    // Collecting waits for the seller to mark the parcel ready.
-    allowedNextStatuses: mine ? (cfg.RIDER_STEPS[delivery.status] || []).filter((step) => step !== "PICKED_UP" || ready) : [],
+    // AVAILABLE | CLAIMED | READY_FOR_PICKUP | COLLECTED | ON_THE_WAY | DELIVERED
+    stage: parcelStage(delivery),
+    // Collecting is confirmed by the seller entering the pickup code, not by a rider's button.
+    allowedNextStatuses: mine ? cfg.RIDER_STEPS[delivery.status] || [] : [],
     ready,
     readyAt: delivery.readyAt || null,
     waitingForSeller: !ready && ["READY_FOR_PICKUP", "ASSIGNED"].includes(delivery.status),
-    progress: progressOf(delivery, o),
+    pickupCode: pickup.code,
+    pickupCodeExpiresAt: pickup.expiresAt,
+    pickupCodeLocked: mine && (delivery.pickupCodeAttempts || 0) >= cfg.settings().pickupCodeMaxAttempts,
+    minVehicle: delivery.minVehicle || "BICYCLE",
+    minVehicleLabel: cfg.VEHICLE_LABEL[delivery.minVehicle || "BICYCLE"],
+    progress: events.stagesFor(o || {}, { delivery }),
     canConfirm: mine && delivery.status === "OUT_FOR_DELIVERY",
     fee: Number(delivery.fee) || 0,
     distanceKm: Number(delivery.distanceKm) || 0,
@@ -93,7 +115,9 @@ async function serialize(delivery, { rider = null, reveal = false, order = null 
       ? { address: delivery.dropAddress || "", lat: delivery.dropLat, lng: delivery.dropLng }
       : { address: (delivery.dropAddress || "").split(", ").slice(-1)[0] || "", lat: null, lng: null },
     customer: mine ? { name: o?.recipient?.name || o?.customer?.name || "Buyer", phone: o?.recipient?.phone || o?.customer?.phone || "" } : null,
-    items: items.map((i) => ({ name: i.name, quantity: i.quantity })),
+    // Names and counts only, and only for the rider who claimed it. Never an image.
+    itemCount: items.reduce((n, i) => n + (Number(i.quantity) || 0), 0),
+    items: mine ? items.map((i) => ({ name: i.name, quantity: i.quantity })) : [],
     offerExpiresAt: delivery.offerExpiresAt || null,
     assignedAt: delivery.assignedAt || null,
     pickedUpAt: delivery.pickedUpAt || null,
@@ -109,6 +133,7 @@ const riderAccount = (rider, user) => ({
   name: user?.Fullname || "",
   phone: user?.phone || "",
   vehicleType: rider.vehicleType,
+  vehicleLabel: cfg.VEHICLE_LABEL[rider.vehicleType] || "",
   plateNumber: rider.plateNumber || "",
   province: rider.province || "",
   district: rider.district || "",
@@ -126,37 +151,57 @@ const riderAccount = (rider, user) => ({
  * Called when a seller marks its part preparing (`ready: false`) and when it
  * marks it ready (a job made while preparing becomes ready).
  */
-async function createForOrder(order, vendorIds, { ready = true } = {}) {
+async function createForOrder(order, vendorIds, { ready = true, minVehicle } = {}) {
   const created = [];
+  const vehicle = cfg.readVehicle(minVehicle) || "BICYCLE";
   const drop = order.shippingAddress?.lat != null ? { lat: order.shippingAddress.lat, lng: order.shippingAddress.lng } : null;
-  for (const parcel of order.shippingBreakdown || []) {
+  for (const parcel of [...(order.shippingBreakdown || [])]) {
     if (parcel.method !== "RIDER" || !vendorIds.includes(idOf(parcel.vendor)) || !drop) continue;
-    const existing = await Delivery.findOne({ order: order._id, vendor: idOf(parcel.vendor), status: { $ne: "CANCELLED" } });
+    const vendorId = idOf(parcel.vendor);
+    const existing = await Delivery.findOne({ order: order._id, vendor: vendorId, status: { $ne: "CANCELLED" } });
     if (existing) {
       if (ready && !existing.readyAt) await markReady(existing);
       continue;
     }
     const store = parcel.store ? await Store.findById(parcel.store).lean() : null;
     if (store?.pickupLat == null) continue;
+    // The seller's decision is checked again here: if they have since switched Ikiguzi delivery off,
+    // this parcel is theirs to deliver, not offered to delivery people.
+    if (store.riderDelivery === false || store.riderDelivery === 0) {
+      await switchParcelToSeller(order, vendorId, { event: "DELIVERY_METHOD_CHANGED", reason: "Ikiguzi delivery was switched off for this store" });
+      continue;
+    }
     const { km } = cfg.quote({ lat: store.pickupLat, lng: store.pickupLng }, drop);
-    const delivery = await Delivery.create({
-      order: order._id,
-      vendor: idOf(parcel.vendor),
-      store: idOf(store),
-      pickupLat: store.pickupLat,
-      pickupLng: store.pickupLng,
-      pickupName: store.storeName,
-      pickupAddress: store.businessAddress || store.address?.street || "",
-      dropLat: drop.lat,
-      dropLng: drop.lng,
-      dropAddress: addressLine(order.shippingAddress),
-      distanceKm: km,
-      fee: Number(parcel.fee) || 0,
-      readyAt: ready ? new Date() : null,
-      history: [ready
-        ? { status: "READY_FOR_SHIPMENT", at: new Date(), note: "Ready at the store" }
-        : { status: "READY_FOR_PICKUP", at: new Date(), note: "The seller is preparing it: offered to riders" }],
-    });
+    let delivery;
+    try {
+      delivery = await Delivery.create({
+        order: order._id,
+        vendor: vendorId,
+        store: idOf(store),
+        // One live job per parcel: a second create for the same parcel is refused by the database.
+        jobKey: `${idOf(order)}:${vendorId}`,
+        pickupLat: store.pickupLat,
+        pickupLng: store.pickupLng,
+        pickupName: store.storeName,
+        pickupAddress: store.businessAddress || store.address?.street || "",
+        dropLat: drop.lat,
+        dropLng: drop.lng,
+        dropAddress: addressLine(order.shippingAddress),
+        distanceKm: km,
+        fee: Number(parcel.fee) || 0,
+        minVehicle: vehicle,
+        readyAt: ready ? new Date() : null,
+        history: [ready
+          ? { status: "READY_FOR_SHIPMENT", at: new Date(), note: "Ready at the store" }
+          : { status: "READY_FOR_PICKUP", at: new Date(), note: "The seller accepted it: open to delivery people" }],
+      });
+    } catch (error) {
+      if (error.code !== 11000) throw error;
+      // A concurrent accept created it first: use that one.
+      const first = await Delivery.findOne({ order: order._id, vendor: vendorId, status: { $ne: "CANCELLED" } });
+      if (first && ready && !first.readyAt) await markReady(first);
+      continue;
+    }
     created.push(delivery);
     await dispatch(delivery._id);
   }
@@ -173,9 +218,13 @@ async function orderPaid(order) {
   return [];
 }
 
-/** A seller started preparing its part of a paid order: its rider parcels are offered now. */
-async function sellerStarted(order, vendorIds) {
-  return createForOrder(order, vendorIds, { ready: false });
+/**
+ * A seller accepted its part of a paid order: its rider parcels are open to
+ * every approved rider whose vehicle can carry them, right away, while the
+ * seller prepares them.
+ */
+async function sellerStarted(order, vendorIds, { minVehicle } = {}) {
+  return createForOrder(order, vendorIds, { ready: false, minVehicle });
 }
 
 /**
@@ -190,12 +239,14 @@ async function markReady(delivery) {
   await delivery.save();
   if (delivery.rider && delivery.status === "ASSIGNED") {
     const due = new Date(now.getTime() + cfg.settings().pickupMinutes * 60 * 1000);
+    // The pickup code exists from this moment; only this rider can see it.
+    await ensurePickupCode(delivery).catch(() => {});
     notifications.notify(delivery.rider, {
       type: "DELIVERY",
-      title: "Parcel ready: collect it now",
-      message: `${delivery.pickupName} has your parcel ready. Collect it by ${kigaliTime(due)}.`,
+      title: "Package ready for pickup",
+      message: `${delivery.pickupName} has your parcel ready. Collect it by ${kigaliTime(due)}: show the seller your pickup code.`,
       link: "/delivery/trip",
-      sms: `Ikiguzi: your parcel at ${delivery.pickupName} is ready. Collect it by ${kigaliTime(due)}.`,
+      sms: `Ikiguzi: your parcel at ${delivery.pickupName} is ready. Collect it by ${kigaliTime(due)}. Open the app for your pickup code.`,
     }).catch(() => {});
   } else if (!delivery.rider) {
     await dispatch(delivery._id);
@@ -223,13 +274,14 @@ async function sellerStepped(order, vendorIds, step) {
 }
 
 /** Riders who may be offered a job at `pickup` right now, nearest first. */
-async function nearbyRiders(pickup, exclude) {
+async function nearbyRiders(pickup, exclude, minVehicle) {
   const s = cfg.settings();
   const since = new Date(Date.now() - s.locationMaxAgeMinutes * 60 * 1000);
   const busy = new Set((await Delivery.find({ status: { $in: cfg.ACTIVE } }).select("rider").lean()).map((d) => idOf(d.rider)));
   const online = await Rider.find({ status: "APPROVED", isOnline: true, locationAt: { $gte: since } }).lean();
   return online
-    .filter((r) => !exclude.has(idOf(r.user)) && !busy.has(idOf(r.user)))
+    // Only riders whose vehicle can carry it hear about it.
+    .filter((r) => !exclude.has(idOf(r.user)) && !busy.has(idOf(r.user)) && cfg.canCarry(r.vehicleType, minVehicle))
     .map((r) => ({ rider: r, km: cfg.haversineKm(r.lat, r.lng, pickup.lat, pickup.lng) }))
     .filter((c) => c.km <= s.radiusKm)
     .sort((a, b) => a.km - b.km)
@@ -242,7 +294,7 @@ async function dispatch(deliveryId) {
   if (!delivery || delivery.rider || delivery.status !== "READY_FOR_PICKUP") return [];
   const s = cfg.settings();
   const asked = new Set([...(delivery.offers || []).map((o) => idOf(o.rider)), ...(delivery.rejectedBy || []).map(String)]);
-  const candidates = await nearbyRiders({ lat: delivery.pickupLat, lng: delivery.pickupLng }, asked);
+  const candidates = await nearbyRiders({ lat: delivery.pickupLat, lng: delivery.pickupLng }, asked, delivery.minVehicle);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + s.offerTimeoutSeconds * 1000);
   delivery.offers = [
@@ -255,7 +307,7 @@ async function dispatch(deliveryId) {
     notifications.notify(c.rider.user, {
       type: "DELIVERY",
       title: `New delivery: ${money(delivery.fee)}`,
-      message: `Pick up at ${delivery.pickupName}, ${Math.round(c.km * 10) / 10} km from you${delivery.readyAt ? "" : " (the seller is still preparing it)"}. Answer within ${s.offerTimeoutSeconds} seconds.`,
+      message: `Pick up at ${delivery.pickupName}, ${Math.round(c.km * 10) / 10} km from you${delivery.readyAt ? "" : " (the seller is still preparing it)"}. Needs at least a ${cfg.VEHICLE_LABEL[delivery.minVehicle || "BICYCLE"].toLowerCase()}. Claim it before someone else does.`,
       link: `/delivery/offers/${idOf(delivery)}`,
       sms: `Ikiguzi: new delivery at ${delivery.pickupName} (${money(delivery.fee)}). Open the app to accept.`,
     }).catch(() => {});
@@ -281,9 +333,11 @@ async function wakeRiders(delivery, skip, { widen = false } = {}) {
   const reach = s.radiusKm * (widen ? 2 : 1);
   const riders = await Rider.find({ status: "APPROVED" }).lean();
   const woken = riders
-    .filter((r) => { const id = idOf(r.user); return !skip.has(id) && !already.has(id) && !busy.has(id); })
+    .filter((r) => { const id = idOf(r.user); return !skip.has(id) && !already.has(id) && !busy.has(id) && cfg.canCarry(r.vehicleType, delivery.minVehicle); })
     .map((r) => ({ r, km: r.lat != null ? cfg.haversineKm(r.lat, r.lng, delivery.pickupLat, delivery.pickupLng) : null }))
-    .filter(({ r, km }) => (km != null && km <= reach) || areaOf(r).some((d) => place.includes(String(d).toLowerCase())))
+    // Near by position or district, or a rider we know nothing about yet (just approved:
+    // no position, no district): they must hear about parcels too, not only people already placed.
+    .filter(({ r, km }) => (km != null && km <= reach) || areaOf(r).some((d) => place.includes(String(d).toLowerCase())) || (r.lat == null && !areaOf(r).length))
     .slice(0, s.maxOfferRecipients);
   if (!woken.length) return [];
   await Delivery.updateOne({ _id: idOf(delivery) }, { $set: { alerted: [...already, ...woken.map(({ r }) => idOf(r.user))] } });
@@ -363,11 +417,13 @@ async function setArea(user, body = {}) {
 
 async function register(user, body = {}) {
   if (await Rider.findOne({ user: idOf(user) }).lean()) throw httpError(409, "You're already signed up as a rider.");
-  const vehicleType = String(body.vehicleType || "MOTORBIKE").toUpperCase();
-  if (!["MOTORBIKE", "BICYCLE", "CAR", "ON_FOOT"].includes(vehicleType)) throw httpError(400, "Choose motorbike, bicycle, car or on foot.");
+  // The rider's real vehicle decides which parcels they may carry. Walking isn't a delivery vehicle.
+  // (An admin adding a courier who names no vehicle gets the smallest, so nothing is claimed that their vehicle can't carry.)
+  const vehicleType = cfg.readVehicle(body.vehicleType) || (body.approved && !body.vehicleType ? "BICYCLE" : null);
+  if (!vehicleType) throw httpError(400, "Choose your vehicle: bicycle, motorcycle or car.");
   const plateNumber = String(body.plateNumber || "").trim().toUpperCase().slice(0, 20);
   // Riders signing themselves up give their plate; an admin adding a rider vouches for them.
-  if (!body.approved && ["MOTORBIKE", "CAR"].includes(vehicleType) && plateNumber.length < 4) throw httpError(400, "Enter your plate number.");
+  if (!body.approved && ["MOTORCYCLE", "CAR"].includes(vehicleType) && plateNumber.length < 4) throw httpError(400, "Enter your plate number.");
   // The district they work in (the sign-up forms ask for it; older apps don't send it).
   const area = readArea(body);
   const rider = await Rider.create({ user: idOf(user), vehicleType, plateNumber: plateNumber || undefined, ...area, status: body.approved ? "APPROVED" : "PENDING" });
@@ -393,14 +449,31 @@ async function updateLocation(user, body = {}) {
   rider.accuracyM = reading(body.accuracyM ?? body.accuracy, 0, 10000);
   rider.locationAt = new Date();
   await rider.save();
+  await tellSellerArriving(user, point).catch(() => {});
   return { location: { lat: point.lat, lng: point.lng, at: rider.locationAt } };
+}
+
+/** The first time a rider heading to a store gets close, the seller hears it once. */
+async function tellSellerArriving(user, point) {
+  const delivery = await Delivery.findOne({ rider: idOf(user), status: "ASSIGNED", arrivingAlertedAt: null });
+  if (!delivery) return;
+  if (cfg.haversineKm(point.lat, point.lng, delivery.pickupLat, delivery.pickupLng) > cfg.settings().arrivingKm) return;
+  const marked = await Delivery.updateOne({ _id: idOf(delivery), arrivingAlertedAt: null }, { $set: { arrivingAlertedAt: new Date() } });
+  if (!marked.modifiedCount) return;
+  const order = await Order.findById(delivery.order).select("orderNumber").lean();
+  notifications.notify(delivery.vendor, {
+    type: "DELIVERY",
+    title: "The delivery person is arriving",
+    message: `They are at your door for order ${order?.orderNumber || ""}. ${delivery.readyAt ? "Ask for the pickup code and enter it in the order." : "The parcel isn't marked ready yet."}`,
+    link: `/vendor/orders/${idOf(delivery.order)}`,
+  }).catch(() => {});
 }
 
 /**
  * Takes a parcel back from the rider who accepted it (before pickup) and
  * offers it to other riders; never back to that rider.
  */
-async function handBack(delivery, note) {
+async function handBack(delivery, note, { reason } = {}) {
   const riderId = idOf(delivery.rider);
   delivery.rider = null;
   delivery.status = "READY_FOR_PICKUP";
@@ -408,6 +481,12 @@ async function handBack(delivery, note) {
   delivery.pickupWarnedAt = null;
   delivery.lateAt = null;
   delivery.offerExpiresAt = null;
+  delivery.arrivingAlertedAt = null;
+  // The next rider gets a fresh code: the old one (and any wrong tries on it) dies with this assignment.
+  delivery.pickupCode = null;
+  delivery.pickupCodeExpiresAt = null;
+  delivery.pickupCodeAttempts = 0;
+  if (reason) delivery.releaseReason = String(reason).slice(0, 300);
   delivery.rejectedBy = [...new Set([...(delivery.rejectedBy || []).map(String), riderId])];
   delivery.history = withHistory(delivery, "READY_FOR_PICKUP", note);
   await delivery.save();
@@ -424,7 +503,8 @@ async function setAvailability(user, body = {}) {
   if (!rider.isOnline) {
     const assigned = await Delivery.find({ rider: idOf(user), status: "ASSIGNED" });
     for (const delivery of assigned) {
-      await handBack(delivery, "The rider went offline; offered to others");
+      await handBack(delivery, "The rider went offline; offered to others", { reason: "The delivery person went offline" });
+      await logAssignmentEvent(delivery, "ASSIGNMENT_RELEASED", { actor: user, role: "delivery", reason: "The delivery person went offline before collecting it" });
       handedBack += 1;
     }
   }
@@ -434,19 +514,46 @@ async function setAvailability(user, body = {}) {
 const wasOffered = (delivery, userId) =>
   (delivery.offers || []).some((o) => idOf(o.rider) === userId) || (delivery.alerted || []).map(String).includes(userId);
 
-/** Jobs this rider may take: offered to them, or open and within range now. */
+/** Of these jobs' stores, the ids that currently let Ikiguzi delivery people deliver. */
+async function storesUsingIkiguzi(jobs) {
+  const ids = [...new Set(jobs.map((d) => idOf(d.store)).filter(Boolean))];
+  if (!ids.length) return new Set();
+  const stores = await Store.find({ _id: { $in: ids } }).select("riderDelivery").lean();
+  return new Set(stores.filter((s) => s.riderDelivery !== false && s.riderDelivery !== 0).map((s) => idOf(s)));
+}
+
+/** Writes one assignment event (claimed, given back…) with the order it belongs to. */
+async function logAssignmentEvent(delivery, event, { actor, role, reason, from, to } = {}) {
+  await events.log({
+    order: delivery.order, delivery, event, from: from || delivery.status, to: to || undefined,
+    actor, role, reason, reference: `delivery:${idOf(delivery)}`,
+  });
+}
+
+/**
+ * Every open parcel this rider could carry: approved, vehicle big enough, not one
+ * they turned down. Nothing else gates seeing it (being online, having a position, or
+ * having been "offered" it), so a rider approved a minute ago sees what's there.
+ * Nearest first; parcels with no known distance last. `online` and `busy` tell the
+ * app whether they can claim it right now.
+ */
 async function listAvailable(user) {
   const rider = await approvedRider(user);
-  if (!rider.isOnline) return { deliveries: [], online: false, radiusKm: cfg.settings().radiusKm };
   const me = idOf(user);
-  const { radiusKm } = cfg.settings();
+  const busy = Boolean(await Delivery.findOne({ rider: me, status: { $in: cfg.ACTIVE } }).select("_id").lean());
   const open = await Delivery.find({ status: "READY_FOR_PICKUP", rider: null }).lean();
-  const near = open
-    .filter((d) => !(d.rejectedBy || []).map(String).includes(me))
+  const allowed = await storesUsingIkiguzi(open);
+  const eligible = open
+    .filter((d) => allowed.has(idOf(d.store)) && !(d.rejectedBy || []).map(String).includes(me) && cfg.canCarry(rider.vehicleType, d.minVehicle))
     .map((d) => ({ d, km: rider.lat != null ? cfg.haversineKm(rider.lat, rider.lng, d.pickupLat, d.pickupLng) : null }))
-    .filter(({ d, km }) => wasOffered(d, me) || (km != null && km <= radiusKm))
-    .sort((a, b) => (a.km ?? 0) - (b.km ?? 0));
-  return { deliveries: await Promise.all(near.map(({ d }) => serialize(d, { rider }))), online: true, radiusKm };
+    .sort((a, b) => (a.km ?? Infinity) - (b.km ?? Infinity));
+  return {
+    deliveries: await Promise.all(eligible.map(({ d }) => serialize(d, { rider }))),
+    online: Boolean(rider.isOnline),
+    busy,
+    vehicleType: rider.vehicleType,
+    radiusKm: cfg.settings().radiusKm,
+  };
 }
 
 async function active(user) {
@@ -467,14 +574,21 @@ async function offerFor(user, deliveryId) {
   if (delivery.status === "CANCELLED") throw httpError(410, "The buyer's order was cancelled, so this parcel isn't needed.", "OFFER_GONE");
   if (delivery.rider || delivery.status !== "READY_FOR_PICKUP") throw httpError(410, "Another rider already took this parcel.", "OFFER_GONE");
   if ((delivery.rejectedBy || []).map(String).includes(me)) throw httpError(410, "You turned this parcel down.", "OFFER_GONE");
-  const km = rider.lat != null ? cfg.haversineKm(rider.lat, rider.lng, delivery.pickupLat, delivery.pickupLng) : null;
-  const canTake = rider.status === "APPROVED" && (wasOffered(delivery, me) || (km != null && km <= cfg.settings().radiusKm));
-  return { delivery: await serialize(delivery, { rider }), mine: false, canTake, online: Boolean(rider.isOnline) };
+  // A delivery person never sees a parcel their vehicle can't carry, nor one whose seller delivers it themselves.
+  if (!cfg.canCarry(rider.vehicleType, delivery.minVehicle)) throw httpError(403, `This parcel needs at least a ${cfg.VEHICLE_LABEL[delivery.minVehicle || "BICYCLE"].toLowerCase()}, and your registered vehicle can't carry it.`, "VEHICLE_TOO_SMALL");
+  if (!(await storesUsingIkiguzi([delivery])).has(idOf(delivery.store))) throw httpError(410, "The seller delivers this order themselves.", "OFFER_GONE");
+  const busy = Boolean(await Delivery.findOne({ rider: me, status: { $in: cfg.ACTIVE } }).select("_id").lean());
+  return {
+    delivery: await serialize(delivery, { rider }),
+    mine: false,
+    canTake: rider.status === "APPROVED" && !busy,
+    tooSmall: false,
+    online: Boolean(rider.isOnline),
+  };
 }
 
 async function accept(user, deliveryId) {
   const rider = await approvedRider(user);
-  if (!rider.isOnline) throw httpError(409, "Go online to take deliveries.");
   const me = idOf(user);
   if (await Delivery.findOne({ rider: me, status: { $in: cfg.ACTIVE } }).lean()) {
     throw httpError(409, "Finish your current delivery first.", "RIDER_BUSY");
@@ -482,26 +596,40 @@ async function accept(user, deliveryId) {
   const current = await Delivery.findById(deliveryId).lean();
   if (!current) throw httpError(404, "This delivery no longer exists.");
   const km = rider.lat != null ? cfg.haversineKm(rider.lat, rider.lng, current.pickupLat, current.pickupLng) : null;
-  if (!wasOffered(current, me) && !(km != null && km <= cfg.settings().radiusKm)) {
-    throw httpError(403, `This parcel is more than ${cfg.settings().radiusKm} km from you. Only nearby riders can take it.`, "DELIVERY_OUT_OF_RANGE");
+  // The vehicle must fit: enforced here and again inside the update below.
+  if (!cfg.canCarry(rider.vehicleType, current.minVehicle)) {
+    throw httpError(403, `This parcel needs at least a ${cfg.VEHICLE_LABEL[current.minVehicle || "BICYCLE"].toLowerCase()}. Your registered vehicle is a ${cfg.VEHICLE_LABEL[rider.vehicleType].toLowerCase()}.`, "VEHICLE_TOO_SMALL");
   }
+  if (current.status === "READY_FOR_PICKUP" && !(await storesUsingIkiguzi([current])).has(idOf(current.store))) {
+    throw httpError(410, "The seller delivers this order themselves.", "OFFER_GONE");
+  }
+  if ((current.rejectedBy || []).map(String).includes(me)) throw httpError(409, "You gave this parcel up, so it isn't offered to you again.", "OFFER_GONE");
   const now = new Date();
-  // First to accept wins: the update only applies while nobody has it.
+  // First to claim wins. The update only applies while nobody has the parcel, it is still
+  // open, and its vehicle requirement is one this rider's vehicle meets (the seller may have
+  // changed it a moment ago). Two riders can never both succeed.
+  const fitting = cfg.VEHICLES.filter((v) => cfg.canCarry(rider.vehicleType, v));
   const claimed = await Delivery.updateOne(
-    { _id: current._id, rider: null, status: "READY_FOR_PICKUP" },
-    { $set: { rider: me, status: "ASSIGNED", assignedAt: now, pickupWarnedAt: null, lateAt: null } },
+    { _id: current._id, rider: null, status: "READY_FOR_PICKUP", minVehicle: { $in: fitting } },
+    { $set: { rider: me, status: "ASSIGNED", assignedAt: now, pickupWarnedAt: null, lateAt: null, arrivingAlertedAt: null, pickupCodeAttempts: 0 } },
   );
-  if (!claimed.modifiedCount) throw httpError(409, "Another rider already took this delivery.", "DELIVERY_ALREADY_ASSIGNED");
+  if (!claimed.modifiedCount) {
+    const latest = await Delivery.findById(current._id).select("rider status minVehicle").lean();
+    if (latest && !latest.rider && latest.status === "READY_FOR_PICKUP") throw httpError(403, "The seller changed the vehicle this parcel needs, and yours can't carry it.", "VEHICLE_TOO_SMALL");
+    throw httpError(409, "Another rider already took this delivery.", "DELIVERY_ALREADY_ASSIGNED");
+  }
 
+  // Claiming a delivery means they are working: no separate "go online" step stands in the way.
+  if (!rider.isOnline) { rider.isOnline = true; await rider.save(); }
   const delivery = await Delivery.findById(current._id);
   delivery.offers = (delivery.offers || []).map((o) => ({ ...o, response: idOf(o.rider) === me ? "ACCEPTED" : o.response === "OFFERED" ? "EXPIRED" : o.response }));
-  delivery.history = withHistory(delivery, "ASSIGNED", "A rider is heading to the store");
+  delivery.history = withHistory(delivery, "ASSIGNED", "A rider claimed it and is heading to the store");
   await delivery.save();
 
   const name = (await User.findById(me).select("Fullname").lean())?.Fullname || "A rider";
-  notifications.notify(delivery.vendor, {
-    type: "DELIVERY", title: `${name} is coming for your parcel`, message: "Have the parcel ready for the Ikiguzi rider.", link: "/vendor/orders",
-  }).catch(() => {});
+  const claimedOrder = await Order.findById(delivery.order).select("orderNumber user recipient items shippingMethod orderStatus paidAt acceptedAt preparedAt packagedAt");
+  await logAssignmentEvent(delivery, "RIDER_ASSIGNED", { actor: user, role: "delivery", from: "READY_FOR_PICKUP", to: "ASSIGNED" });
+  if (claimedOrder) notifications.riderAssigned(claimedOrder, delivery, { riderName: name, vehicleLabel: cfg.VEHICLE_LABEL[rider.vehicleType] }).catch(() => {});
   const due = new Date(now.getTime() + cfg.settings().pickupMinutes * 60 * 1000);
   const away = km != null ? ` (${Math.round(km * 10) / 10} km away)` : "";
   return {
@@ -526,62 +654,204 @@ async function reject(user, deliveryId) {
   return { declined: true };
 }
 
-/** The rider can't come after all: before pickup, they hand the parcel back to other riders. */
-async function release(user, deliveryId) {
+/**
+ * The rider genuinely can't do it: before collecting, they give the parcel back with a
+ * reason. It returns to the open pool for other compatible riders (never to them again),
+ * and the seller, buyer and admins are told. After collection it can only be moved by
+ * Ikiguzi (a controlled handover), never by the rider.
+ */
+async function release(user, deliveryId, body = {}) {
   await approvedRider(user);
+  const reason = String(body.reason || "").trim();
+  if (reason.length < 5) throw httpError(400, "Say why you can't complete this delivery (at least a few words).", "REASON_REQUIRED");
   const delivery = await Delivery.findOne({ _id: deliveryId, rider: idOf(user) });
   if (!delivery) throw httpError(404, "This delivery isn't assigned to you.");
-  if (delivery.status !== "ASSIGNED") throw httpError(409, "You already collected this parcel. Deliver it and confirm with the buyer's code.");
-  await handBack(delivery, "The rider handed it back; offered to others");
+  if (delivery.status !== "ASSIGNED") {
+    throw httpError(409, "You already collected this parcel. Deliver it and confirm with the buyer's code, or contact Ikiguzi support if you can't.", "ALREADY_COLLECTED");
+  }
+  const riderName = (await User.findById(idOf(user)).select("Fullname").lean())?.Fullname || "The delivery person";
+  await handBack(delivery, `The delivery person gave it back: ${reason.slice(0, 120)}`, { reason });
+  const order = await Order.findById(delivery.order).select("orderNumber user");
+  await logAssignmentEvent(delivery, "ASSIGNMENT_RELEASED", { actor: user, role: "delivery", from: "ASSIGNED", to: "READY_FOR_PICKUP", reason });
   notifications.notify(delivery.vendor, {
-    type: "DELIVERY", title: "A new rider is being found",
-    message: "The rider can't come after all. Ikiguzi is offering your parcel to other riders.", link: "/vendor/orders",
+    type: "DELIVERY", title: "A new delivery person is being found",
+    message: `${riderName} can't come after all (${reason.slice(0, 100)}). Ikiguzi is offering your parcel to other delivery people.`, link: `/vendor/orders/${idOf(delivery.order)}`,
   }).catch(() => {});
+  if (order) {
+    notifications.notify(order.user, {
+      type: "DELIVERY", title: `Finding another delivery person for ${order.orderNumber}`,
+      message: "The first delivery person couldn't come, so your parcel was offered to others. Nothing else for you to do.", link: `/orders/${idOf(order)}`,
+    }).catch(() => {});
+    notifications.deliveryException(order, { title: "A delivery person gave a parcel back", message: `${riderName}: ${reason.slice(0, 150)}` }).catch(() => {});
+  }
   return { released: true };
 }
 
-/** picked_up, then out for delivery: each step only from the one before it. */
+/** The order follows its parcels: shipped once one is collected, out for delivery once one is on its way. */
+async function followOrder(order, step, at = new Date()) {
+  const flow = ["CONFIRMED", "PROCESSING", "READY_FOR_SHIPMENT", "SHIPPED", "OUT_FOR_DELIVERY"];
+  if (!order || flow.indexOf(order.orderStatus) >= flow.indexOf(step)) return order;
+  order.orderStatus = step;
+  if (!order.shippedAt) order.shippedAt = at;
+  await order.save();
+  socketService.emitOrderStatusUpdate(order);
+  return order;
+}
+
+/**
+ * The rider sets off for the buyer. This is the only step a rider takes by
+ * themselves: collecting is confirmed by the seller entering the pickup code,
+ * and delivery by the buyer's code.
+ */
 async function updateStatus(user, deliveryId, body = {}) {
   const rider = await approvedRider(user);
   const delivery = await Delivery.findOne({ _id: deliveryId, rider: idOf(user) });
   if (!delivery) throw httpError(404, "This delivery isn't assigned to you.");
   const next = String(body.status || "").toUpperCase();
+  if (next === "PICKED_UP") {
+    throw httpError(409, "You can't confirm collection yourself. Show the seller your pickup code: when they enter it, the parcel counts as collected.", "PICKUP_NEEDS_SELLER_CODE");
+  }
   if (!(cfg.RIDER_STEPS[delivery.status] || []).includes(next)) {
     throw httpError(409, `This delivery is ${cfg.LABELS[delivery.status].toLowerCase()}; that step isn't possible now.`, "INVALID_STEP");
   }
-  if (next === "PICKED_UP" && !delivery.readyAt) {
-    throw httpError(409, "The seller hasn't marked this parcel ready yet. Wait nearby: you'll get a message the moment it is.", "PARCEL_NOT_READY");
-  }
-  const now = new Date();
-  delivery.status = next;
-  if (next === "PICKED_UP") delivery.pickedUpAt = now;
-  delivery.history = withHistory(delivery, next);
-  await delivery.save();
+  // Only from collected, and only once: the update re-checks the status.
+  const moved = await Delivery.updateOne({ _id: delivery._id, rider: idOf(user), status: "PICKED_UP" }, { $set: { status: "OUT_FOR_DELIVERY" } });
+  if (!moved.modifiedCount) throw httpError(409, "This delivery already moved on.", "INVALID_STEP");
+  const fresh = await Delivery.findById(delivery._id);
+  fresh.history = withHistory(fresh, "OUT_FOR_DELIVERY");
+  await fresh.save();
 
-  // The order follows its parcels: shipped once one is collected, out for
-  // delivery once one is on its way (sellers can't move rider parcels).
-  const order = await Order.findById(delivery.order);
-  const orderStep = next === "PICKED_UP" ? "SHIPPED" : "OUT_FOR_DELIVERY";
-  const flow = ["CONFIRMED", "PROCESSING", "READY_FOR_SHIPMENT", "SHIPPED", "OUT_FOR_DELIVERY"];
-  if (order && flow.indexOf(order.orderStatus) < flow.indexOf(orderStep)) {
-    order.orderStatus = orderStep;
-    if (!order.shippedAt) order.shippedAt = now;
-    await order.save();
-    socketService.emitOrderStatusUpdate(order);
-  }
-  if (order && next === "OUT_FOR_DELIVERY") {
+  const order = await followOrder(await Order.findById(fresh.order), "OUT_FOR_DELIVERY");
+  await logAssignmentEvent(fresh, "ON_THE_WAY", { actor: user, role: "delivery", from: "PICKED_UP", to: "OUT_FOR_DELIVERY" });
+  if (order) {
     notifications.notify(order.user, {
       type: "DELIVERY",
-      title: `Your parcel from ${delivery.pickupName} is on its way`,
-      message: "Give the rider your 6-digit delivery code only when you have the parcel in hand.",
+      title: `Your parcel from ${fresh.pickupName} is on its way`,
+      message: "Give the delivery person your 6-digit delivery code only when you have the parcel in hand.",
       link: `/orders/${idOf(order)}`,
-      sms: { phone: order.recipient?.phone, text: `Ikiguzi: your parcel from ${delivery.pickupName} is on its way. Give the rider your delivery code only when you have it.` },
+      sms: { phone: order.recipient?.phone, text: `Ikiguzi: your parcel from ${fresh.pickupName} is on its way. Give the delivery person your delivery code only when you have it.` },
     }).catch(() => {});
   }
-  return { delivery: await serialize(delivery, { rider, reveal: true, order }) };
+  return { delivery: await serialize(fresh, { rider, reveal: true, order }) };
 }
 
-/** The buyer's 6-digit code (and an optional photo) completes the parcel. */
+/** What a seller sees of its parcel: who is coming and where it stands. Never a code. */
+async function vendorParcel(delivery) {
+  const d = delivery.toObject ? delivery.toObject() : delivery;
+  const rider = d.rider ? await Rider.findOne({ user: idOf(d.rider) }).lean() : null;
+  const user = d.rider ? await User.findById(idOf(d.rider)).select("Fullname phone").lean() : null;
+  return {
+    id: idOf(d),
+    status: d.status,
+    stage: parcelStage(d),
+    ready: Boolean(d.readyAt),
+    minVehicle: d.minVehicle || "BICYCLE",
+    minVehicleLabel: cfg.VEHICLE_LABEL[d.minVehicle || "BICYCLE"],
+    fee: Number(d.fee) || 0,
+    pickupVerifiedAt: d.pickupVerifiedAt || null,
+    pickupCodeLocked: (d.pickupCodeAttempts || 0) >= cfg.settings().pickupCodeMaxAttempts && d.status === "ASSIGNED",
+    rider: rider ? { name: user?.Fullname || "", phone: user?.phone || "", vehicle: cfg.VEHICLE_LABEL[rider.vehicleType] || "", plateNumber: rider.plateNumber || "" } : null,
+  };
+}
+
+/**
+ * The seller changes the smallest vehicle an order needs. Before collection only: a
+ * rider whose vehicle can no longer carry it is released (and told) and the parcel
+ * returns to the pool for compatible riders. After collection it is refused.
+ */
+async function setMinVehicle({ actor, vendorIds, orderId, vehicle }) {
+  const wanted = cfg.readVehicle(vehicle);
+  if (!wanted) throw httpError(400, "Choose the smallest vehicle this order needs: bicycle, motorcycle or car.");
+  const delivery = await Delivery.findOne({ order: idOf(orderId), vendor: { $in: vendorIds.map(String) }, status: { $ne: "CANCELLED" } });
+  if (!delivery) throw httpError(409, "This order has no Ikiguzi delivery to set a vehicle for.", "NO_DELIVERY");
+  if (["PICKED_UP", "OUT_FOR_DELIVERY", "DELIVERED"].includes(delivery.status)) {
+    throw httpError(409, "The parcel was already collected, so its vehicle can't change.", "ALREADY_COLLECTED");
+  }
+  const previous = delivery.minVehicle || "BICYCLE";
+  if (previous === wanted) return { delivery: await vendorParcel(delivery), released: false };
+  const changed = await Delivery.updateOne({ _id: delivery._id, status: { $in: ["READY_FOR_PICKUP", "ASSIGNED"] } }, { $set: { minVehicle: wanted } });
+  if (!changed.modifiedCount) throw httpError(409, "The parcel was just collected, so its vehicle can't change.", "ALREADY_COLLECTED");
+  await events.log({ order: delivery.order, delivery, event: "VEHICLE_CHANGED", actor, reason: `${cfg.VEHICLE_LABEL[previous]} → ${cfg.VEHICLE_LABEL[wanted]}`, reference: `delivery:${idOf(delivery)}` });
+  let released = false;
+  const fresh = await Delivery.findById(delivery._id);
+  if (fresh.status === "ASSIGNED" && fresh.rider) {
+    const rider = await Rider.findOne({ user: idOf(fresh.rider) }).lean();
+    if (!rider || !cfg.canCarry(rider.vehicleType, wanted)) {
+      const riderId = await handBack(fresh, `The seller now needs at least a ${cfg.VEHICLE_LABEL[wanted].toLowerCase()}`, { reason: "The seller changed the vehicle this parcel needs" });
+      await logAssignmentEvent(fresh, "ASSIGNMENT_RELEASED", { actor, reason: `The vehicle requirement became ${cfg.VEHICLE_LABEL[wanted]}; the delivery person's vehicle can't carry it`, from: "ASSIGNED", to: "READY_FOR_PICKUP" });
+      notifications.notify(riderId, { type: "DELIVERY", title: "Delivery taken off you", message: `${fresh.pickupName} now needs at least a ${cfg.VEHICLE_LABEL[wanted].toLowerCase()}, which your vehicle can't carry. Don't collect it.`, link: "/delivery" }).catch(() => {});
+      released = true;
+    }
+  } else if (fresh.status === "READY_FOR_PICKUP") {
+    await dispatch(fresh._id).catch(() => {});
+  }
+  return { delivery: await vendorParcel(await Delivery.findById(delivery._id)), released };
+}
+
+/**
+ * The seller confirms collection by typing the code the rider shows. A right code
+ * does everything at once: the parcel is collected, the code dies, the order moves
+ * on, the buyer and admins are told. The rider can't do this for themselves.
+ * Wrong tries are counted in the database and lock the code (admins are told).
+ * `vendorIds` are the seller ids the caller acts for; `actor` is who is typing.
+ */
+async function verifyPickup({ actor, vendorIds, orderId, code }) {
+  const order = await Order.findById(orderId);
+  if (!order) throw httpError(404, "Order not found.");
+  const delivery = await Delivery.findOne({ order: idOf(order), vendor: { $in: vendorIds.map(String) }, status: { $ne: "CANCELLED" } });
+  if (!delivery) throw httpError(409, "No delivery person is collecting this order from you.", "NO_DELIVERY");
+  if (["PICKED_UP", "OUT_FOR_DELIVERY", "DELIVERED"].includes(delivery.status)) throw httpError(409, "This parcel was already collected.", "ALREADY_COLLECTED");
+  if (delivery.status !== "ASSIGNED") throw httpError(409, "No delivery person has claimed this parcel yet.", "NOT_CLAIMED");
+  if (!delivery.readyAt) throw httpError(409, "Mark the order ready for pickup first.", "PARCEL_NOT_READY");
+
+  const { pickupCodeMaxAttempts } = cfg.settings();
+  const typed = String(code || "").trim();
+  // Every try is counted first, in the database, so the code can't be guessed by repeating the request.
+  const counted = await Delivery.updateOne({ _id: delivery._id, status: "ASSIGNED", pickupCodeAttempts: { $lt: pickupCodeMaxAttempts } }, { $inc: { pickupCodeAttempts: 1 } });
+  if (!counted.modifiedCount) throw httpError(423, "Too many wrong pickup codes. Ikiguzi support must confirm this collection.", "PICKUP_CODE_LOCKED");
+  const attempts = (delivery.pickupCodeAttempts || 0) + 1;
+
+  const stored = delivery.pickupCode || "";
+  const expired = !stored || !delivery.pickupCodeExpiresAt || new Date(delivery.pickupCodeExpiresAt) <= new Date();
+  const same = !expired && typed.length === stored.length && crypto.timingSafeEqual(Buffer.from(typed), Buffer.from(stored));
+  if (!same) {
+    await logAssignmentEvent(delivery, "PICKUP_FAILED", { actor, reason: expired ? "Pickup code expired or missing" : "Wrong pickup code", from: "ASSIGNED", to: "ASSIGNED" });
+    const left = pickupCodeMaxAttempts - attempts;
+    if (left <= 0) {
+      notifications.deliveryException(order, { title: "Pickup code locked", message: `Too many wrong pickup codes at ${delivery.pickupName}. Confirm the collection by hand if the parcel did change hands.` }).catch(() => {});
+    }
+    if (expired) throw httpError(410, "This pickup code has expired. Ask the delivery person to open their app: it shows a fresh one.", "PICKUP_CODE_EXPIRED");
+    throw httpError(400, left > 0 ? `That pickup code is wrong. ${left} attempt${left === 1 ? "" : "s"} left.` : "That pickup code is wrong. Pickup is now locked for Ikiguzi support.", "CODE_INVALID");
+  }
+
+  const now = new Date();
+  // The code is spent in the same update that uses it: replaying it (or racing two requests) fails.
+  const done = await Delivery.updateOne(
+    { _id: delivery._id, status: "ASSIGNED", pickupCode: stored },
+    { $set: { status: "PICKED_UP", pickedUpAt: now, pickupVerifiedAt: now, pickupVerifiedBy: idOf(actor), pickupCode: null, pickupCodeExpiresAt: null } },
+  );
+  if (!done.modifiedCount) throw httpError(409, "This parcel was already collected.", "ALREADY_COLLECTED");
+
+  const fresh = await Delivery.findById(delivery._id);
+  fresh.history = withHistory(fresh, "PICKED_UP", "The seller verified the pickup code");
+  await fresh.save();
+  await followOrder(order, "SHIPPED", now);
+  const riderName = (await User.findById(idOf(fresh.rider)).select("Fullname").lean())?.Fullname || "";
+  await logAssignmentEvent(fresh, "PICKUP_VERIFIED", { actor, from: "ASSIGNED", to: "PICKED_UP", reason: `Pickup code verified for ${riderName || "the delivery person"}` });
+  notifications.pickupVerified(order, fresh, { riderName }).catch(() => {});
+  notifications.notify(fresh.rider, {
+    type: "DELIVERY", title: "Collected: start the delivery",
+    message: `${fresh.pickupName} confirmed you have the parcel. Head to the buyer, then tap Start the delivery.`, link: "/delivery/trip",
+  }).catch(() => {});
+  return { delivery: await vendorParcel(fresh), message: "Pickup confirmed. The parcel is with the delivery person." };
+}
+
+/**
+ * The buyer's 6-digit code, typed by the rider at the door, delivers the parcel.
+ * Step 1 (one transaction): check the code and mark the parcel and order delivered.
+ * Step 2 (`settleDelivery`): move the money. If step 2 fails the delivery stays
+ * delivered; the failure is recorded for retry and admins are told.
+ */
 async function confirm(user, deliveryId, body = {}) {
   const rider = await approvedRider(user);
   const me = idOf(user);
@@ -597,12 +867,18 @@ async function confirm(user, deliveryId, body = {}) {
 
   const session = await orm.startSession();
   session.startTransaction();
+  let order;
+  let complete;
   try {
-    const order = await Order.findById(delivery.order).session(session);
-    const code = String(body.code || "").trim();
-    if (!order?.deliveryOtp || code !== order.deliveryOtp) {
+    order = await Order.findById(delivery.order).session(session);
+    const typed = String(body.code || "").trim();
+    const stored = order?.deliveryOtp || "";
+    const same = stored && typed.length === stored.length && crypto.timingSafeEqual(Buffer.from(typed), Buffer.from(stored));
+    if (!same) {
       await session.abortTransaction();
       const left = codeMaxAttempts - (delivery.codeAttempts || 0) - 1;
+      await logAssignmentEvent(delivery, "DELIVERY_FAILED", { actor: user, role: "delivery", reason: "Wrong delivery code", from: "OUT_FOR_DELIVERY", to: "OUT_FOR_DELIVERY" });
+      if (left <= 0 && order) notifications.deliveryException(order, { title: "Delivery code locked", message: "Too many wrong delivery codes. Confirm the delivery by hand if the buyer did receive it." }).catch(() => {});
       throw httpError(400, left > 0 ? `Wrong delivery code. ${left} attempt${left === 1 ? "" : "s"} left.` : "Wrong delivery code. This delivery is now locked for Ikiguzi support.", "CODE_INVALID");
     }
     if (order.paymentStatus !== "PAID" && order.paymentMethod !== "CASH_ON_DELIVERY") {
@@ -610,23 +886,84 @@ async function confirm(user, deliveryId, body = {}) {
       throw httpError(409, "This order isn't paid, so it can't be delivered.");
     }
     const vendorId = idOf(delivery.vendor);
-    const { complete } = await handover.handOver({ order, vendorIds: [vendorId], riders: { [vendorId]: me }, session });
+    ({ complete } = await handover.markDelivered({ order, vendorIds: [vendorId], session }));
+    // Used once: a finished order's code stops existing. (A multi-seller order keeps it for the others.)
+    if (complete) { order.deliveryOtp = null; await order.save({ session }); }
     delivery.status = "DELIVERED";
     delivery.deliveredAt = new Date();
+    delivery.settlementStatus = "PENDING";
     if (body.proofPhotoUrl) delivery.proofPhotoUrl = String(body.proofPhotoUrl).slice(0, 500);
     delivery.history = withHistory(delivery, "DELIVERED", "Confirmed with the buyer's code");
     await delivery.save({ session });
     await session.commitTransaction();
-
-    socketService.emitOrderStatusUpdate(order);
-    notifications.orderDelivered(order, { complete, vendorIds: [vendorId] }).catch(() => {});
-    return { delivery: await serialize(delivery, { rider, reveal: true, order }), earned: Number(delivery.fee) || 0 };
   } catch (error) {
     if (session.inTransaction()) await session.abortTransaction();
     throw error;
   } finally {
     session.endSession();
   }
+
+  socketService.emitOrderStatusUpdate(order);
+  await logAssignmentEvent(delivery, "DELIVERY_VERIFIED", { actor: user, role: "delivery", from: "OUT_FOR_DELIVERY", to: "DELIVERED" });
+  notifications.deliveryVerified(order, delivery, { complete }).catch(() => {});
+  const settlement = await settleDelivery(delivery._id);
+  return {
+    delivery: await serialize(await Delivery.findById(delivery._id), { rider, reveal: true, order }),
+    earned: Number(delivery.fee) || 0,
+    settlement: settlement.status,
+  };
+}
+
+/**
+ * Moves the money for a delivered parcel, exactly once. Safe to call again at any
+ * time (a retry, a double click, two workers): one caller wins the SETTLING claim,
+ * and only HELD settlements are ever released. A failure never undoes the delivery:
+ * it's recorded (FAILED + the reason) for the retry worker and the admins.
+ */
+async function settleDelivery(deliveryId) {
+  const claim = await Delivery.updateOne(
+    { _id: idOf(deliveryId), status: "DELIVERED", settlementStatus: { $in: ["PENDING", "FAILED"] } },
+    { $set: { settlementStatus: "SETTLING", settlementError: null } },
+  );
+  if (!claim.modifiedCount) return { status: (await Delivery.findById(idOf(deliveryId)).select("settlementStatus").lean())?.settlementStatus || "NONE", ran: false };
+
+  const delivery = await Delivery.findById(idOf(deliveryId));
+  const vendorId = idOf(delivery.vendor);
+  const session = await orm.startSession();
+  session.startTransaction();
+  try {
+    const order = await Order.findById(delivery.order).session(session);
+    const complete = order.orderStatus === "DELIVERED" || Boolean(order.isDelivered);
+    await handover.settle({ order, vendorIds: [vendorId], riders: { [vendorId]: idOf(delivery.rider) }, complete, session });
+    delivery.settlementStatus = "SETTLED";
+    delivery.settledAt = new Date();
+    delivery.settlementError = null;
+    await delivery.save({ session });
+    await session.commitTransaction();
+    await events.log({ order: delivery.order, delivery, event: "SETTLEMENT_COMPLETED", from: "SETTLING", to: "SETTLED", role: "system", reference: `delivery:${idOf(delivery)}` });
+    notifications.orderDelivered(order, { complete, vendorIds: [vendorId] }).catch(() => {});
+    return { status: "SETTLED", ran: true };
+  } catch (error) {
+    if (session.inTransaction()) await session.abortTransaction();
+    console.error(`[Settlement] delivery ${idOf(delivery)} failed:`, error.message);
+    await Delivery.updateOne({ _id: idOf(delivery) }, { $set: { settlementStatus: "FAILED", settlementError: String(error.message).slice(0, 300) } });
+    await events.log({ order: delivery.order, delivery, event: "SETTLEMENT_FAILED", from: "SETTLING", to: "FAILED", role: "system", reason: error.message, reference: `delivery:${idOf(delivery)}` });
+    const failed = await Order.findById(delivery.order).select("orderNumber").lean();
+    notifications.deliveryException(failed || { orderNumber: "", _id: delivery.order }, { title: "Payment settlement failed", message: "The delivery is confirmed but the money could not be released. It is retried automatically; you can retry it from the order." }).catch(() => {});
+    return { status: "FAILED", ran: true, error: error.message };
+  } finally {
+    session.endSession();
+  }
+}
+
+/** Failed (or stuck) settlements try again; run every minute. */
+async function retrySettlements(now = new Date()) {
+  const stuckBefore = new Date(now.getTime() - 10 * 60 * 1000);
+  await Delivery.updateMany({ status: "DELIVERED", settlementStatus: "SETTLING", updatedAt: { $lte: stuckBefore } }, { $set: { settlementStatus: "FAILED" } });
+  const due = await Delivery.find({ status: "DELIVERED", settlementStatus: "FAILED" }).select("_id").lean();
+  let settled = 0;
+  for (const d of due) if ((await settleDelivery(d._id)).status === "SETTLED") settled += 1;
+  return { tried: due.length, settled };
 }
 
 async function history(user, { page = 1, limit = 20 } = {}) {
@@ -694,7 +1031,8 @@ async function checkLatePickups(now = new Date()) {
     const reassignAt = new Date(dueAt.getTime() + minutes(s.reassignAfterMinutes));
     const riderId = idOf(delivery.rider);
     if (now >= reassignAt) {
-      await handBack(delivery, `Not collected by ${kigaliTime(dueAt)}; offered to other riders`);
+      await handBack(delivery, `Not collected by ${kigaliTime(dueAt)}; offered to other riders`, { reason: "Not collected in time" });
+      await logAssignmentEvent(delivery, "ASSIGNMENT_RELEASED", { reason: "The delivery person did not collect it in time", from: "ASSIGNED", to: "READY_FOR_PICKUP" });
       notifications.notify(riderId, {
         type: "DELIVERY", title: "Delivery given to another rider",
         message: `You didn't collect the parcel at ${delivery.pickupName} in time, so it went to another rider.`,
@@ -736,20 +1074,134 @@ async function checkLatePickups(now = new Date()) {
 }
 
 /** Admin: takes a parcel back from a rider who hasn't collected it and offers it to others. */
-async function adminRelease(deliveryId, { note } = {}) {
+async function adminRelease(deliveryId, { note, admin } = {}) {
   const delivery = await Delivery.findById(deliveryId);
   if (!delivery) throw httpError(404, "This delivery no longer exists.");
   if (delivery.status !== "ASSIGNED") {
     throw httpError(409, delivery.status === "READY_FOR_PICKUP" ? "No rider has this parcel yet." : "The rider already collected this parcel; it can't be handed to someone else now.");
   }
   const reason = String(note || "").trim().slice(0, 200);
-  const riderId = await handBack(delivery, `Ikiguzi gave the parcel to another rider${reason ? `: ${reason}` : ""}`);
+  if (reason.length < 10) throw httpError(400, "Say why Ikiguzi is stepping in (at least a few words). It is written to the audit record.", "REASON_REQUIRED");
+  const riderId = await handBack(delivery, `Ikiguzi gave the parcel to another rider${reason ? `: ${reason}` : ""}`, { reason: reason || "Released by Ikiguzi" });
+  await logAssignmentEvent(delivery, "ADMIN_INTERVENTION", { actor: admin, role: "admin", reason: `Released the assignment${reason ? `: ${reason}` : ""}`, from: "ASSIGNED", to: "READY_FOR_PICKUP" });
   notifications.notify(riderId, {
     type: "DELIVERY", title: "Delivery given to another rider",
     message: `Ikiguzi gave the parcel at ${delivery.pickupName} to another rider${reason ? `: ${reason}` : "."} Don't collect it.`,
     link: "/delivery", sms: `Ikiguzi: the parcel at ${delivery.pickupName} went to another rider. Don't collect it.`,
   }).catch(() => {});
   return { released: true };
+}
+
+
+/* ------------------------ exceptional admin intervention ----------------------- */
+
+/**
+ * The only way Ikiguzi moves an order's delivery: never an ordinary button, always with a
+ * reason (10+ characters), the administrator's identity, and an immutable ADMIN_INTERVENTION
+ * record of the status before and after. Actions:
+ *   RELEASE_ASSIGNMENT  take it from the delivery person before collection (back to the pool)
+ *   CONFIRM_PICKUP      the pickup happened but the code could not be verified
+ *   HANDOVER            after collection: give the parcel to another approved, compatible delivery person
+ *   CONFIRM_DELIVERY    the buyer got it but the code could not be entered
+ *   RETRY_SETTLEMENT    move the money for a delivered parcel again
+ */
+async function intervene(admin, orderId, body = {}) {
+  const action = String(body.action || "").toUpperCase();
+  const reason = String(body.reason || "").trim();
+  if (!["RELEASE_ASSIGNMENT", "CONFIRM_PICKUP", "HANDOVER", "CONFIRM_DELIVERY", "RETRY_SETTLEMENT"].includes(action)) {
+    throw httpError(400, "Choose an action: release the assignment, confirm the pickup, hand the parcel over, confirm the delivery or retry the settlement.");
+  }
+  if (reason.length < 10) throw httpError(400, "Write the reason (at least 10 characters). It is kept in the audit record.", "REASON_REQUIRED");
+  const filter = { order: idOf(orderId), status: { $ne: "CANCELLED" } };
+  if (body.deliveryId) filter._id = idOf(body.deliveryId);
+  const rows = await Delivery.find(filter);
+  if (!rows.length) throw httpError(404, "This order has no Ikiguzi delivery to step into.");
+  if (rows.length > 1) throw httpError(400, "This order has several parcels. Say which one with deliveryId.");
+  const delivery = rows[0];
+  const before = delivery.status;
+  const order = await Order.findById(delivery.order);
+  const note = (what) => events.record({ order, delivery, event: "ADMIN_INTERVENTION", from: before, to: delivery.status, actor: admin, role: admin.role, reason: `${action}: ${reason}`, reference: `delivery:${idOf(delivery)}`, meta: { action, what } });
+
+  if (action === "RELEASE_ASSIGNMENT") {
+    if (before !== "ASSIGNED") throw httpError(409, before === "READY_FOR_PICKUP" ? "No delivery person has this parcel yet." : "The parcel was already collected: use a handover instead.");
+    const riderId = await handBack(delivery, `Ikiguzi took it back: ${reason.slice(0, 150)}`, { reason });
+    await note("released");
+    notifications.notify(riderId, { type: "DELIVERY", title: "Delivery given to another delivery person", message: `Ikiguzi took the parcel at ${delivery.pickupName} back. Don't collect it.`, link: "/delivery" }).catch(() => {});
+    return { message: "The assignment was released and the parcel is open to other delivery people.", status: "READY_FOR_PICKUP" };
+  }
+
+  if (action === "CONFIRM_PICKUP") {
+    if (before !== "ASSIGNED") throw httpError(409, "Only a claimed parcel that hasn't been collected can be confirmed as collected.");
+    if (!delivery.readyAt) throw httpError(409, "The seller hasn't marked this parcel ready yet.");
+    const now = new Date();
+    const moved = await Delivery.updateOne({ _id: delivery._id, status: "ASSIGNED" }, { $set: { status: "PICKED_UP", pickedUpAt: now, pickupVerifiedAt: now, pickupVerifiedBy: idOf(admin), pickupCode: null, pickupCodeExpiresAt: null } });
+    if (!moved.modifiedCount) throw httpError(409, "This parcel was just collected.");
+    const fresh = await Delivery.findById(delivery._id);
+    fresh.history = withHistory(fresh, "PICKED_UP", "Ikiguzi confirmed the pickup");
+    await fresh.save();
+    await followOrder(order, "SHIPPED", now);
+    delivery.status = "PICKED_UP";
+    await note("pickup confirmed");
+    const riderName = (await User.findById(idOf(fresh.rider)).select("Fullname").lean())?.Fullname || "";
+    notifications.pickupVerified(order, fresh, { riderName }).catch(() => {});
+    notifications.notify(fresh.rider, { type: "DELIVERY", title: "Collected: start the delivery", message: "Ikiguzi confirmed you have the parcel. Head to the buyer.", link: "/delivery/trip" }).catch(() => {});
+    return { message: "Pickup confirmed by Ikiguzi.", status: "PICKED_UP" };
+  }
+
+  if (action === "HANDOVER") {
+    if (!["PICKED_UP", "OUT_FOR_DELIVERY"].includes(before)) throw httpError(409, "A handover is only for a parcel that was collected and is not yet delivered.");
+    const toId = idOf(body.toRider);
+    const target = toId ? await Rider.findOne({ user: toId }) : null;
+    if (!target || target.status !== "APPROVED") throw httpError(400, "Choose an approved delivery person to take the parcel (toRider).");
+    if (toId === idOf(delivery.rider)) throw httpError(400, "That delivery person already has the parcel.");
+    if (!cfg.canCarry(target.vehicleType, delivery.minVehicle)) throw httpError(403, "That delivery person's vehicle can't carry this parcel.", "VEHICLE_TOO_SMALL");
+    if (await Delivery.findOne({ rider: toId, status: { $in: cfg.ACTIVE } }).lean()) throw httpError(409, "That delivery person is already on a delivery.");
+    const previous = idOf(delivery.rider);
+    const moved = await Delivery.updateOne({ _id: delivery._id, status: before, rider: previous }, { $set: { rider: toId, assignedAt: new Date(), codeAttempts: 0 } });
+    if (!moved.modifiedCount) throw httpError(409, "The parcel just changed hands.");
+    const fresh = await Delivery.findById(delivery._id);
+    fresh.history = withHistory(fresh, before, "Ikiguzi handed the parcel to another delivery person");
+    await fresh.save();
+    await note("handover");
+    notifications.notify(previous, { type: "DELIVERY", title: "Parcel handed to someone else", message: `Ikiguzi gave the parcel from ${delivery.pickupName} to another delivery person.`, link: "/delivery" }).catch(() => {});
+    notifications.notify(toId, { type: "DELIVERY", title: "A parcel was handed to you", message: `Take the parcel from ${delivery.pickupName} to the buyer and confirm with their delivery code.`, link: "/delivery/trip" }).catch(() => {});
+    return { message: "The parcel was handed to the new delivery person.", status: before };
+  }
+
+  if (action === "CONFIRM_DELIVERY") {
+    if (!["PICKED_UP", "OUT_FOR_DELIVERY"].includes(before)) throw httpError(409, "Only a collected parcel can be confirmed delivered.");
+    const session = await orm.startSession();
+    session.startTransaction();
+    let complete;
+    try {
+      const fresh = await Order.findById(delivery.order).session(session);
+      ({ complete } = await handover.markDelivered({ order: fresh, vendorIds: [idOf(delivery.vendor)], session }));
+      if (complete) { fresh.deliveryOtp = null; await fresh.save({ session }); }
+      const moved = await Delivery.updateOne({ _id: delivery._id, status: before }, { $set: { status: "DELIVERED", deliveredAt: new Date(), settlementStatus: "PENDING" } }, { session });
+      if (!moved.modifiedCount) throw httpError(409, "The parcel just changed.");
+      await session.commitTransaction();
+    } catch (error) {
+      if (session.inTransaction()) await session.abortTransaction();
+      throw error;
+    } finally {
+      session.endSession();
+    }
+    delivery.status = "DELIVERED";
+    await note("delivery confirmed");
+    const done = await Order.findById(delivery.order);
+    socketService.emitOrderStatusUpdate(done);
+    notifications.deliveryVerified(done, delivery, { complete }).catch(() => {});
+    const settlement = await settleDelivery(delivery._id);
+    return { message: "Delivery confirmed by Ikiguzi.", status: "DELIVERED", settlement: settlement.status };
+  }
+
+  // RETRY_SETTLEMENT
+  if (before !== "DELIVERED") throw httpError(409, "Only a delivered parcel has a settlement to retry.");
+  if (delivery.settlementStatus === "SETTLED") throw httpError(409, "This parcel's money was already settled.");
+  if (delivery.settlementStatus === "SETTLING") throw httpError(409, "The settlement is running right now. Try again in a minute.");
+  await note("settlement retried");
+  const result = await settleDelivery(delivery._id);
+  return { message: result.status === "SETTLED" ? "The money was settled." : `The settlement ${String(result.status).toLowerCase()}.`, status: before, settlement: result.status };
 }
 
 /* -------------------------------- sellers ------------------------------- */
@@ -762,6 +1214,7 @@ async function cancelForOrder(orderId) {
       notifications.notify(delivery.rider, { type: "DELIVERY", title: "Delivery cancelled", message: `The order for ${delivery.pickupName} was cancelled. Don't collect it.`, link: "/delivery" }).catch(() => {});
     }
     delivery.status = "CANCELLED";
+    delivery.jobKey = null;
     delivery.history = withHistory(delivery, "CANCELLED", "The order was cancelled");
     await delivery.save();
   }
@@ -792,35 +1245,116 @@ async function checkUnclaimed(now = new Date()) {
  * and the parcel becomes the seller's own delivery (its fee goes to the seller
  * at hand-over, which the buyer's code confirms as usual).
  */
-async function sellerDelivers(vendorIds, orderId) {
+async function sellerDelivers(vendorIds, orderId, { actor, reason } = {}) {
   const order = await Order.findById(orderId);
   if (!order) throw httpError(404, "Order not found.");
   const ids = vendorIds.map(String);
-  const parcels = [...(order.shippingBreakdown || [])];
-  const at = parcels.findIndex((p) => p.method === "RIDER" && ids.includes(idOf(p.vendor)));
-  const parcel = parcels[at];
+  const parcel = (order.shippingBreakdown || []).find((p) => p.method === "RIDER" && ids.includes(idOf(p.vendor)));
   if (!parcel) throw httpError(409, "This parcel isn't waiting for an Ikiguzi rider.");
-  const vendorId = idOf(parcel.vendor);
+  await switchParcelToSeller(order, idOf(parcel.vendor), { actor, role: actor?.role, event: "DELIVERY_METHOD_CHANGED", reason: reason || "The seller delivers this parcel itself" });
+  return { order };
+}
+
+/**
+ * The parcel becomes the seller's own delivery. Only while no delivery person has claimed it:
+ * the open job is withdrawn with a conditional update, so a claim that lands first wins and this
+ * refuses. The delivery fee stays what the buyer paid; it now goes to the seller at hand-over.
+ */
+async function switchParcelToSeller(order, vendorId, { actor, role, event, reason } = {}) {
   const delivery = await Delivery.findOne({ order: order._id, vendor: vendorId, status: { $ne: "CANCELLED" } });
-  if (delivery?.rider || (delivery && delivery.status !== "READY_FOR_PICKUP")) {
-    throw httpError(409, "A rider has already accepted this parcel. Ask Ikiguzi support if they can't come.", "RIDER_ASSIGNED");
-  }
   if (delivery) {
-    delivery.status = "CANCELLED";
-    delivery.history = withHistory(delivery, "CANCELLED", "The seller delivers it");
-    await delivery.save();
+    const withdrawn = await Delivery.updateOne(
+      { _id: delivery._id, status: "READY_FOR_PICKUP", rider: null },
+      { $set: { status: "CANCELLED", jobKey: null, history: withHistory(delivery, "CANCELLED", reason || "The seller delivers it") } },
+    );
+    if (!withdrawn.modifiedCount) {
+      throw httpError(409, "A delivery person has already accepted this parcel. Ask Ikiguzi support if they can't come.", "RIDER_ASSIGNED");
+    }
   }
+  const parcels = [...(order.shippingBreakdown || [])];
+  const at = parcels.findIndex((p) => idOf(p.vendor) === String(vendorId) && p.method === "RIDER");
+  if (at === -1) return order;
+  const parcel = parcels[at];
   parcels[at] = { ...parcel, method: "STANDARD", source: "seller", eta: "The seller delivers it", zoneName: "Seller delivery" };
   order.shippingBreakdown = parcels;
   await order.save();
   socketService.emitOrderStatusUpdate(order);
+  await events.log({ order, delivery, event: event || "DELIVERY_METHOD_CHANGED", from: "RIDER", to: "SELLER", actor, role: role || (actor ? undefined : "system"), reason });
   notifications.notify(order.user, {
     type: "DELIVERY",
     title: `${parcel.storeName || "The seller"} is delivering your parcel`,
     message: "Give the seller your 6-digit delivery code only when you have the parcel in hand.",
     link: `/orders/${idOf(order)}`,
   }).catch(() => {});
-  return { order };
+  return order;
+}
+
+/**
+ * The seller turned Ikiguzi delivery off for a store: every open job of that store that no
+ * delivery person has claimed goes back to the seller. Jobs already claimed stay with the
+ * delivery person who took them (they set off on the strength of it).
+ */
+async function withdrawOpenJobs(storeId, vendorId, actor) {
+  const open = await Delivery.find({ store: idOf(storeId), status: "READY_FOR_PICKUP", rider: null }).select("order").lean();
+  let withdrawn = 0;
+  for (const job of open) {
+    try {
+      await sellerDelivers([idOf(vendorId)], job.order, { actor, reason: "The seller switched Ikiguzi delivery off for this store" });
+      withdrawn += 1;
+    } catch (error) {
+      if (error.code !== "RIDER_ASSIGNED") console.error("[Delivery withdraw] failed:", error.message);
+    }
+  }
+  const claimed = await Delivery.countDocuments({ store: idOf(storeId), status: { $in: cfg.ACTIVE } });
+  return { withdrawn, keptWithDeliveryPeople: claimed };
+}
+
+/**
+ * Recovery for an order the buyer paid for as seller delivery that the seller now wants Ikiguzi
+ * delivery people to deliver. Never automatic: only the seller can ask, only while the parcel is
+ * still with them, only if the store has a pickup pin and Ikiguzi delivery on, and only if the buyer's
+ * address can be placed on the map. The fee the buyer paid stays as it was (it becomes the delivery
+ * person's pay); the change is recorded in the order's history.
+ */
+async function useIkiguziDelivery({ actor, vendorIds, orderId, minVehicle }) {
+  const order = await Order.findById(orderId);
+  if (!order) throw httpError(404, "Order not found.");
+  const ids = vendorIds.map(String);
+  const parcels = [...(order.shippingBreakdown || [])];
+  const at = parcels.findIndex((p) => ids.includes(idOf(p.vendor)) && !["RIDER", "PICKUP"].includes(p.method));
+  if (at === -1) {
+    throw httpError(409, parcels.some((p) => ids.includes(idOf(p.vendor)) && p.method === "RIDER") ? "This order is already open to Ikiguzi delivery people." : "This order can't be delivered by Ikiguzi delivery people (the buyer collects it, or it isn't yours).", "NOT_APPLICABLE");
+  }
+  if (order.paymentStatus !== "PAID") throw httpError(409, "Only a paid order can be handed to delivery people.", "NOT_PAID");
+  if (order.shippingMethod === "PICKUP") throw httpError(409, "The buyer collects this order.", "NOT_APPLICABLE");
+  if (["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED", "COMPLETED", "CANCELLED", "REFUNDED", "RETURNED", "FAILED"].includes(order.orderStatus)) {
+    throw httpError(409, "This order has already left the store or is closed, so its delivery can't change.", "TOO_LATE");
+  }
+  const parcel = parcels[at];
+  const vendorId = idOf(parcel.vendor);
+  const store = parcel.store ? await Store.findById(parcel.store).lean() : null;
+  if (!store || store.pickupLat == null) throw httpError(409, "Set the store's pickup location first (Stores), so delivery people know where to collect.", "NO_PICKUP_PIN");
+  if (store.riderDelivery === false || store.riderDelivery === 0) throw httpError(409, "Switch on Ikiguzi delivery workers for this store first (Delivery & Settlement).", "DELIVERY_OFF");
+  let drop = order.shippingAddress?.lat != null ? { lat: order.shippingAddress.lat, lng: order.shippingAddress.lng } : null;
+  if (!drop) {
+    const placed = await require("./geocode.service").approximate(order.shippingAddress?.toObject?.() || order.shippingAddress || {});
+    if (!placed) throw httpError(409, "The buyer's address can't be placed on the map, so a delivery person couldn't find it. This order stays with you.", "NO_BUYER_PIN");
+    drop = { lat: placed.lat, lng: placed.lng };
+    order.shippingAddress = { ...(order.shippingAddress?.toObject?.() || order.shippingAddress || {}), lat: drop.lat, lng: drop.lng };
+  }
+  if (!cfg.quote({ lat: store.pickupLat, lng: store.pickupLng }, drop).withinRange) {
+    throw httpError(409, "The buyer is too far from this store for Ikiguzi delivery. This order stays with you.", "OUT_OF_RANGE");
+  }
+  parcels[at] = { ...parcel, method: "RIDER", source: "rider", eta: "Today, by an Ikiguzi rider", zoneName: "Ikiguzi rider" };
+  order.shippingBreakdown = parcels;
+  await order.save();
+  await events.record({ order, event: "DELIVERY_METHOD_CHANGED", from: "SELLER", to: "RIDER", actor, role: actor?.role, reason: "The seller handed this order to Ikiguzi delivery people" });
+  // Already prepared and packaged: ready for pickup now; otherwise open while it is being prepared.
+  const ready = order.orderStatus === "READY_FOR_SHIPMENT";
+  const accepted = Boolean(order.acceptedAt) || ["PROCESSING", "READY_FOR_SHIPMENT"].includes(order.orderStatus);
+  if (accepted) await createForOrder(order, [vendorId], { ready, minVehicle });
+  socketService.emitOrderStatusUpdate(order);
+  return { order, message: accepted ? "Ikiguzi delivery people can now see and claim this order." : "This order will be offered to Ikiguzi delivery people as soon as you accept it." };
 }
 
 /**
@@ -877,4 +1411,5 @@ module.exports = {
   checkUnclaimed, sellerDelivers,
   register, profile, updateLocation, setAvailability, listAvailable, active, offerFor, accept, reject, release, updateStatus, confirm, history, stats, wallet,
   listRiders, reviewRider, adminRelease,
+  withdrawOpenJobs, useIkiguziDelivery, switchParcelToSeller, intervene, verifyPickup, settleDelivery, retrySettlements, followOrder, handBack, setMinVehicle, vendorParcel, ensurePickupCode, logAssignmentEvent, serialize, parcelStage,
 };

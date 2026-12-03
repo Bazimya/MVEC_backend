@@ -31,14 +31,11 @@ async function moveParcelFeeToRider(orderId, vendorId, riderId, session) {
 }
 
 /**
- * Hands over `vendorIds`' parcels. `riders` maps a seller id to the rider who
- * carried that parcel. Saves the order; returns { complete, released }.
+ * Step 1: these sellers' parcels reached the buyer. Records it on the order
+ * (and DELIVERED once every seller has handed over) without moving any money.
+ * Saves the order; returns { complete }.
  */
-async function handOver({ order, vendorIds, riders = {}, session }) {
-  for (const vendorId of vendorIds) {
-    if (riders[vendorId]) await moveParcelFeeToRider(order._id, vendorId, riders[vendorId], session);
-    await releaseVendorEscrow(order._id, vendorId, session);
-  }
+async function markDelivered({ order, vendorIds, session }) {
   const delivered = new Set([...(order.deliveredVendors || []).map(String), ...vendorIds]);
   order.deliveredVendors = [...delivered];
   const complete = vendorsOf(order).every((v) => delivered.has(v));
@@ -56,9 +53,32 @@ async function handOver({ order, vendorIds, riders = {}, session }) {
     order.deliveredAt = new Date();
   }
   await order.save({ session });
+  return { complete };
+}
+
+/**
+ * Step 2: moves the money. Releases each seller's held settlements (and the
+ * delivery fee to the rider who carried the parcel). Only HELD settlements are
+ * touched, so running it twice never pays twice.
+ */
+async function settle({ order, vendorIds, riders = {}, complete, session }) {
+  for (const vendorId of vendorIds) {
+    if (riders[vendorId]) await moveParcelFeeToRider(order._id, vendorId, riders[vendorId], session);
+    await releaseVendorEscrow(order._id, vendorId, session);
+  }
   // Affiliate commission is approved once the whole order is delivered.
   if (complete) await financialService.approveAffiliateCommissionsForOrder({ orderId: order._id, session });
+}
+
+/**
+ * Hands over `vendorIds`' parcels in one go (sellers confirming with the buyer's
+ * code). `riders` maps a seller id to the rider who carried that parcel. Saves
+ * the order; returns { complete, released }.
+ */
+async function handOver({ order, vendorIds, riders = {}, session }) {
+  const { complete } = await markDelivered({ order, vendorIds, session });
+  await settle({ order, vendorIds, riders, complete, session });
   return { complete, released: vendorIds };
 }
 
-module.exports = { handOver, releaseVendorEscrow, vendorsOf };
+module.exports = { handOver, markDelivered, settle, releaseVendorEscrow, vendorsOf };

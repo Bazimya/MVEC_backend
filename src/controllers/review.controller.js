@@ -3,6 +3,23 @@ const Review = require("../models/Review");
 const Product = require("../models/Product");
 const Order = require("../models/Order");
 const Notification = require("../models/Notification");
+const ratings = require("../services/rating.service");
+
+const REVIEW_TEXT = { min: 5, max: 1000 };
+
+/** The order that lets this person review this product: delivered or shipped, containing it. */
+const purchaseOf = (userId, productId) =>
+  Order.findOne({ user: userId, "items.product": productId, orderStatus: { $in: ["DELIVERED", "SHIPPED"] } });
+
+/** Review text is optional; when given it is trimmed, stripped of control characters and bounded. */
+function cleanReviewText(value) {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") return null;
+  const text = value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").replace(/[ \t]+/g, " ").trim();
+  if (text && text.length < REVIEW_TEXT.min) return null;
+  if (text.length > REVIEW_TEXT.max) return null;
+  return text;
+}
 
 // Map DB document -> API row shape the frontend reviews tables expect.
 function imageUrl(product) {
@@ -42,14 +59,21 @@ const populateOpts = [
 // @access  Private (any authenticated role)
 exports.createReview = async (req, res) => {
   try {
-    const { product, rating, reviewText, images } = req.body;
-    const userId = req.user._id;
+    const { product, reviewText, images } = req.body;
+    const userId = req.user._id; // always the signed-in customer: a user id in the body is ignored
 
-    if (!product || !rating) {
-      return res.status(400).json({ message: "Product and rating are required" });
+    if (!product || req.body.rating === undefined || req.body.rating === null || req.body.rating === "") {
+      return res.status(400).json({ message: "Choose a product and a star rating." });
     }
-    if (rating < 1 || rating > 5) {
-      return res.status(400).json({ message: "Rating must be between 1 and 5" });
+    // A number, or a plain digit from a form field; never something JavaScript would coerce (an array, "5 stars").
+    const raw = req.body.rating;
+    const rating = typeof raw === "number" ? raw : typeof raw === "string" && /^\s*\d\s*$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return res.status(400).json({ message: "Choose a rating from 1 to 5 stars." });
+    }
+    const text = cleanReviewText(reviewText);
+    if (text === null) {
+      return res.status(400).json({ message: `Write ${REVIEW_TEXT.min} to ${REVIEW_TEXT.max} characters, or leave the written review empty.` });
     }
     if (!orm.Types.ObjectId.isValid(product)) {
       return res.status(400).json({ message: "Invalid product id" });
@@ -61,11 +85,7 @@ exports.createReview = async (req, res) => {
     }
 
     // Require a verified purchase: an order containing this product.
-    const bought = await Order.findOne({
-      user: userId,
-      "items.product": product,
-      orderStatus: { $in: ["DELIVERED", "SHIPPED"] },
-    });
+    const bought = await purchaseOf(userId, product);
 
     if (!bought) {
       return res.status(403).json({
@@ -83,8 +103,8 @@ exports.createReview = async (req, res) => {
       product,
       parentOrder: bought._id,
       rating,
-      reviewText: reviewText || "",
-      images: images || [],
+      reviewText: text,
+      images: Array.isArray(images) ? images.slice(0, 5) : [],
       isVerifiedPurchase: true,
     });
 
@@ -94,6 +114,10 @@ exports.createReview = async (req, res) => {
       review: mapReview(review.toObject()),
     });
   } catch (error) {
+    // Two taps at once: the database's one-review-per-order rule caught the second.
+    if (error?.name === "SequelizeUniqueConstraintError" || error?.code === 11000) {
+      return res.status(409).json({ message: "You have already reviewed this product" });
+    }
     console.error("Error creating review:", error);
     return res.status(500).json({ message: "Internal server error" });
   }
@@ -114,17 +138,28 @@ exports.listProductReviews = async (req, res) => {
       .sort({ createdAt: -1 });
 
     const productDoc = await Product.findById(productId).select("name");
+    const summary = ratings.summarize(reviews.map((r) => r.rating));
+
+    // Signed-in shoppers also learn whether they already reviewed this product, or may.
+    let viewer = { signedIn: false, reviewed: false, canReview: false };
+    if (req.user?._id) {
+      const mine = reviews.find((r) => String(r.user?._id || r.user) === String(req.user._id))
+        || (await Review.findOne({ user: req.user._id, product: productId }));
+      const reviewed = Boolean(mine);
+      viewer = { signedIn: true, reviewed, canReview: !reviewed && Boolean(await purchaseOf(req.user._id, productId)) };
+    }
 
     return res.status(200).json({
       product: productDoc?.name || null,
-      count: reviews.length,
-      averageRating: reviews.length
-        ? (reviews.reduce((s, r) => s + r.rating, 0) / reviews.length).toFixed(1)
-        : 0,
+      count: summary.count,
+      averageRating: summary.count ? summary.average.toFixed(1) : 0, // "4.3", as this endpoint always sent it
+      distribution: summary.distribution,
+      viewer,
       // Public endpoint: never expose reviewers' email addresses.
       reviews: reviews.map((r) => {
         const row = mapReview(r.toObject());
         delete row.email;
+        row.mine = Boolean(req.user?._id) && String(r.user?._id || r.user) === String(req.user._id);
         // "Aline Uwase" -> "Aline U."
         const parts = String(row.reviewer || "").trim().split(/\s+/).filter(Boolean);
         row.reviewer = parts.length > 1 ? `${parts[0]} ${parts[parts.length - 1][0]}.` : parts[0] || "Verified buyer";

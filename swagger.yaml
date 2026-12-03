@@ -467,13 +467,95 @@ paths:
                   type: string
                 status:
                   type: string
-                  enum: [PENDING, CONFIRMED, PROCESSING, READY_FOR_SHIPMENT, SHIPPED, DELIVERED, CANCELLED, RETURNED, REFUNDED, FAILED]
+                  enum: [ACCEPTED, PROCESSING, PREPARED, PACKAGED, READY_FOR_SHIPMENT, SHIPPED, OUT_FOR_DELIVERY, CANCELLED]
+                  description: The seller's steps, in order (admins and delivery people cannot call this). Delivery is confirmed only with the buyer's code.
+                minVehicle:
+                  type: string
+                  enum: [BICYCLE, MOTORCYCLE, CAR]
+                  description: With ACCEPTED, the smallest vehicle the order needs.
                 paymentStatus:
                   type: string
                   enum: [PENDING, CONFIRMED, PAID, FAILED, REFUNDED]
       responses:
         '200':
           description: Status updated
+
+  /orders/vendor/{id}/verify-pickup:
+    post:
+      summary: The seller enters the pickup code the delivery person shows; that alone confirms collection
+      tags: [Orders]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code:
+                  type: string
+                  example: '123456'
+      responses:
+        '200':
+          description: Collected
+        '400':
+          description: Wrong code (attempts are limited)
+        '423':
+          description: Locked after too many wrong codes
+
+  /orders/vendor/{id}/vehicle:
+    patch:
+      summary: Change the smallest vehicle an order needs (before collection)
+      tags: [Orders]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [vehicle]
+              properties:
+                vehicle:
+                  type: string
+                  enum: [BICYCLE, MOTORCYCLE, CAR]
+      responses:
+        '200':
+          description: Saved (a delivery person whose vehicle can't carry it is released)
+        '409':
+          description: Already collected
+
+  /admin/orders/{id}/intervene:
+    post:
+      summary: Exceptional, audited admin intervention on an order's delivery
+      tags: [Orders]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, reason]
+              properties:
+                action:
+                  type: string
+                  enum: [RELEASE_ASSIGNMENT, CONFIRM_PICKUP, HANDOVER, CONFIRM_DELIVERY, RETRY_SETTLEMENT]
+                reason:
+                  type: string
+                  minLength: 10
+                toRider:
+                  type: string
+                  description: HANDOVER only
+                deliveryId:
+                  type: string
+      responses:
+        '200':
+          description: Applied and recorded
 
   /orders/{id}:
     get:
