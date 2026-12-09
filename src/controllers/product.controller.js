@@ -7,6 +7,7 @@ const listingApproval = require("../services/listingApproval.service");
 const variants = require("../services/variant.service");
 const templates = require("../services/template.service");
 const specService = require("../services/productSpec.service");
+const browse = require("../services/browse.service");
 const ratings = require("../services/rating.service");
 const badges = require("../services/badge.service");
 
@@ -258,7 +259,7 @@ exports.createProduct = async (req, res) => {
     const template = await applySpecs(product, req.body, { isNew: true });
 
     await product.save();
-    if (template) await specService.writeIndex(product._id, template.fields, product.specs);
+    if (template) await specService.reindex(product._id);
     const waiting = product.status === listingApproval.PENDING;
     return res.status(201).json({ message: waiting ? `Product saved. ${WAITING_NOTE}` : "Product created successfully", product: plain(product), waitingForApproval: waiting });
   } catch (error) {
@@ -367,7 +368,7 @@ exports.updateProduct = async (req, res) => {
     Object.assign(product, updates);
     const template = await applySpecs(product, req.body, { categoryChanged });
     await product.save();
-    if (template) await specService.writeIndex(product._id, template.fields, product.specs);
+    if (template) await specService.reindex(product._id);
 
     return res
       .status(200)
@@ -432,6 +433,8 @@ exports.getProductById = async (req, res) => {
     await variants.attach(body);
     await ratings.attach(body);
     body.sellerBadges = await badges.forSeller(vendorId);
+    // Specifications in template order, and the category path for the breadcrumb.
+    Object.assign(body, await browse.detailsFor(body));
     return res.status(200).json({ product: body });
   } catch (error) {
     console.error("Error fetching product by ID:", error);
@@ -459,6 +462,7 @@ exports.getProductBySlug = async (req, res) => {
     await variants.attach(body);
     await ratings.attach(body);
     body.sellerBadges = await badges.forSeller(String(product.vendor?._id || product.vendor || ""));
+    Object.assign(body, await browse.detailsFor(body));
     return res.status(200).json({ product: body });
   } catch (error) {
     console.error("Error fetching product by slug:", error);
@@ -557,6 +561,7 @@ exports.setProductVariants = async (req, res) => {
       return res.status(403).json({ message: "Access denied. You can only change your own products." });
     }
     const result = await variants.setVariants(product._id, req.body?.variants || []);
+    await specService.reindex(product._id); // variant values are filterable too
     return res.status(200).json({ message: result.variants.length ? `${result.variants.length} option${result.variants.length === 1 ? "" : "s"} saved.` : "Options removed.", ...result });
   } catch (error) {
     return res.status(error.statusCode || 500).json({ message: error.message });
@@ -585,5 +590,42 @@ exports.getDeals = async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ message: "We could not load today's deals. Please try again." });
+  }
+};
+
+
+/** Live products by id, in that order, as the shop shows them (no cost prices). */
+async function shapeProducts(ids) {
+  if (!ids.length) return [];
+  const docs = (await Product.find({ _id: { $in: ids }, status: { $in: ["ACTIVE", "OUT_OF_STOCK"] } })
+    .select("-costPrice")
+    .populate("vendor", "Fullname companyName role")
+    .populate("category", "name slug")).map(plain);
+  await variants.attach(docs);
+  await ratings.attach(docs);
+  const byId = new Map(docs.map((d) => [String(d._id || d.id), d]));
+  return ids.map((id) => byId.get(String(id))).filter(Boolean);
+}
+
+// @desc    Shop browsing on the server: category subtree, search, specification
+//          filters (f[slug]=a,b or f[slug]=min..max), price, deals, sort, paging
+// @route   GET /api/products/browse
+// @access  Public
+exports.browseProducts = async (req, res) => {
+  try {
+    return res.status(200).json(await browse.browse(req.query, { shape: shapeProducts }));
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : "We couldn't load products right now. Please try again." });
+  }
+};
+
+// @desc    Compare 2–4 products by their comparable specifications
+// @route   GET /api/products/compare?ids=a,b,c
+// @access  Public
+exports.compareProducts = async (req, res) => {
+  try {
+    return res.status(200).json(await browse.compare(req.query.ids, { shape: shapeProducts }));
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : "We couldn't compare these products right now." });
   }
 };

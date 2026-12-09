@@ -205,6 +205,46 @@ async function writeIndex(productId, fields, specs) {
   return rows.length;
 }
 
+// Variant option names people type for a template attribute ("Colour", "Size").
+const ALIASES = { colour: "color", couleur: "color" };
+/** The variation attribute an option name means, if any. */
+function fieldForOption(fields, key) {
+  const k = ALIASES[String(key).toLowerCase()] || String(key).toLowerCase();
+  return fields.find((f) => f.slug === k || f.name.toLowerCase() === k || f.slug.split("-").pop() === k || f.name.toLowerCase().split(" ").pop() === `${k}s`);
+}
+
+/**
+ * Rebuilds a product's filter rows from its specifications and its variants:
+ * a laptop sold in 8 GB and 16 GB is found by either RAM filter.
+ */
+async function reindex(productOrId) {
+  const Product = require("../models/Product");
+  const ProductVariant = require("../models/ProductVariant");
+  const product = productOrId?.category !== undefined && productOrId?.specs !== undefined ? productOrId : await Product.findById(idOf(productOrId)).select("category specs").lean();
+  if (!product?.category) return 0;
+  const template = await require("./template.service").resolve(idOf(product.category)).catch(() => null);
+  if (!template) return 0;
+  const fields = template.fields;
+  const rows = indexRows(idOf(product), fields, product.specs || {});
+  const variants = await ProductVariant.find({ product: idOf(product) }).select("options stockQuantity").lean();
+  const seen = new Set(rows.map((r) => `${r.attributeSlug}|${String(r.valueText).toLowerCase()}`));
+  for (const v of variants) {
+    for (const [name, value] of Object.entries(v.options || {})) {
+      const f = fieldForOption(fields.filter((x) => x.variation), name);
+      if (!f || blank(value)) continue;
+      const key = `${f.slug}|${String(value).toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let valueNumber = null;
+      if (f.inputType === "MEASUREMENT" || f.inputType === "NUMBER") { try { const m = coerce(f, value); valueNumber = typeof m === "number" ? m : toBase(m.value, m.unit, f.units?.[0] || m.unit) ?? m.value; } catch { /* not a number */ } }
+      rows.push({ product: idOf(product), attribute: f.attributeId, attributeSlug: f.slug, valueText: String(value).slice(0, 255), valueNumber });
+    }
+  }
+  await ProductSpec.deleteMany({ product: idOf(product) });
+  for (const row of rows) await ProductSpec.create(row);
+  return rows.length;
+}
+
 /** A value as people read it: "6.1 in", "4G, 5G", "Yes". */
 function display(field, v) {
   if (blank(v)) return "";
@@ -223,4 +263,4 @@ function present(fields, specs = {}) {
   return fields.filter((f) => !blank(specs?.[f.slug])).map((f) => ({ slug: f.slug, name: f.name, value: specs[f.slug], display: display(f, specs[f.slug]), comparable: f.comparable }));
 }
 
-module.exports = { validate, assertValid, keepCompatible, fromLegacy, indexRows, writeIndex, display, present, coerce };
+module.exports = { reindex, fieldForOption, validate, assertValid, keepCompatible, fromLegacy, indexRows, writeIndex, display, present, coerce };

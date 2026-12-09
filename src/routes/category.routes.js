@@ -45,6 +45,7 @@ router.post("/admin/revalidate", admin, run(() => categories.revalidateAll()));
 router.post("/admin/reorder", admin, run((req) => categories.reorder(req.body?.items)));
 
 // ─── Templates ───────────────────────────────────────────────────────────────
+router.get("/:id/filters", run((req) => require("../services/browse.service").filters(req.params.id)));
 router.get("/:id/template", run(async (req) => templates.resolve(await idOf(req.params.id))));
 router.get("/:id/template/fields", admin, run(async (req) => {
   const id = await idOf(req.params.id);

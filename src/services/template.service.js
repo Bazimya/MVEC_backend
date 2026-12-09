@@ -209,7 +209,7 @@ async function revalidate(categoryIds) {
       const review = errors.length > 0;
       if (review) flagged += 1;
       await Product.updateOne({ _id: p._id }, { $set: { ...(had ? {} : { specs: valid }), specsReview: review, templateVersion: t.version } });
-      await specs.writeIndex(p._id, t.fields, valid);
+      await specs.reindex(p._id);
     }
   }
   return flagged;

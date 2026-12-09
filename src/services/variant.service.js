@@ -66,8 +66,6 @@ const cleanOptions = (raw) => {
   return out;
 };
 
-// Variation names people type that mean a template attribute.
-const ALIASES = { colour: "color", couleur: "color", size: "size" };
 
 /** The category's variation attributes, or null when its template has none (any option names then). */
 async function variationFields(product) {
@@ -77,10 +75,7 @@ async function variationFields(product) {
   return fields.length ? fields : null;
 }
 
-const fieldFor = (fields, key) => {
-  const k = ALIASES[key.toLowerCase()] || key.toLowerCase();
-  return fields.find((f) => f.slug === k || f.name.toLowerCase() === k || f.slug.split("-").pop() === k || f.name.toLowerCase().split(" ").pop() === `${k}s`);
-};
+const fieldFor = (fields, key) => require("./productSpec.service").fieldForOption(fields, key);
 
 /** Checks a variant's options against the variation attributes and makes the values canonical. */
 function checkOptions(fields, options, label) {

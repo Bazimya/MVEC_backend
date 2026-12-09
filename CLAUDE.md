@@ -61,6 +61,8 @@ Tests need MySQL. `tests/helpers/mysql.js` creates and migrates the `_test` data
 - **Variants** must use the category's variation attributes (when its template has any; "Colour" and "Size" map to them), with canonical option values. SKUs are unique within the product and across the seller's other products and variants.
 - **Seller collections** (`/api/collections`, `services/collection.service.js`) group a seller's own products and never touch the marketplace tree.
 - Admin data health: `GET /api/categories/admin/health`, `POST /api/categories/admin/revalidate`.
+- **Buyers** (`services/browse.service.js`): `GET /api/products/browse` filters on the server (category with its whole subtree by id, slug or name; `q` over name, brand, description, SKU and indexed specification values; `f[slug]=a,b` any-of, `f[slug]=min..max` ranges, different fields all-of; `min`/`max` on the effective price; `deal`, `stock`, `sort`, `page`, `limit` ≤ 60) and loads only the page in full. Express 5 keeps `f[...]` keys flat; `browse` reads them. `GET /api/categories/:id/filters` gives the template's filterable fields with value counts or min/max. `GET /api/products/compare?ids=` (2–4) returns the comparable fields any of them has. Product pages carry `specifications` and `categoryPath`.
+- `productSpec.reindex(product)` rebuilds `product_specs` from the specs and the variants (a variant's option value for a variation attribute is filterable too); call it after saving specs or variants.
 
 ## "Advertise here" (`services/adBooking.service.js`, `/api/ad-bookings`)
 

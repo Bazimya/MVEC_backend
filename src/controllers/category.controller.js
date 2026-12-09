@@ -70,6 +70,9 @@ exports.getCategories = async (req, res) => {
         }
       });
 
+      // totalCount: live products here and in every subcategory (for navigation).
+      const total = (n) => { n.totalCount = (n.productCount || 0) + n.children.reduce((sum, c) => sum + total(c), 0); return n.totalCount; };
+      tree.forEach(total);
       return res.status(200).json({ categories: tree });
     }
 

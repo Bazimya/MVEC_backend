@@ -22,6 +22,10 @@ router.get("/", getAllProducts);
 // Flash deals (before "/:id" so the word isn't read as an id)
 router.get("/deals", require("../controllers/product.controller").getDeals);
 
+// Server-side shop browsing and comparison (before "/:id").
+router.get("/browse", require("../controllers/product.controller").browseProducts);
+router.get("/compare", require("../controllers/product.controller").compareProducts);
+
 // Recommendations route - products sorted by rating and recency
 router.get("/recommendations", optionalProtect, getRecommendations);
 

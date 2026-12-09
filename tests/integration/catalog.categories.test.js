@@ -372,6 +372,53 @@ describe("Dynamic categories and specifications", () => {
     });
   });
 
+  describe("buyers: browsing, filters, comparison", () => {
+    test("the shop filters on the server by category subtree, specifications, variant values, price and text", async () => {
+      const phone = await cat("Electronics & Technology", "Mobile Phones & Accessories");
+      const laptop = await cat("Electronics & Technology", "Laptops & Computers");
+      const mk = async (category, name, price, specs, extra = {}) => (await newProduct(category, { name, price, status: "ACTIVE", specs, ...extra })).body.product;
+      const a15 = await mk(phone, "Galaxy A15", 180000, phoneSpecs);
+      const pixel = await mk(phone, "Pixel 8", 650000, { ...phoneSpecs, brand: "Google", model: "Pixel 8", ram: "8 GB", "screen-size": { value: 6.2, unit: "in" }, network: ["5G"] });
+      const hp = await mk(laptop, "HP ProBook", 700000, { brand: "HP", condition: "New", processor: "Intel Core i5", ram: "8 GB", storage: "512 GB", "screen-size": "15.6 in" });
+      // Sold in 8 GB and 16 GB: found by either RAM filter.
+      expect((await request(app).put(`/api/products/${hp._id}/variants`).set(as("seller")).send({ variants: [{ options: { RAM: "8 GB" }, stockQuantity: 2 }, { options: { RAM: "16 GB" }, stockQuantity: 1, price: 800000 }] })).status).toBe(200);
+      await mk(phone, "Hidden draft", 1000, phoneSpecs, { status: "DRAFT" });
+
+      const browse = async (qs) => (await request(app).get(`/api/products/browse?${qs}`)).body;
+      const names = (b) => b.products.map((p) => p.name);
+      const electronics = await browse(`category=${(await cat("Electronics & Technology")).slug}&sort=price-low`);
+      expect(names(electronics)).toEqual(["Galaxy A15", "Pixel 8", "HP ProBook"]);
+      expect(electronics.category.children.find((c) => c.name === "Mobile Phones & Accessories").count).toBe(2);
+      expect(electronics.priceRange).toEqual({ min: 180000, max: 700000 });
+      expect(names(await browse(`category=${phone._id}&f[ram]=8 GB`))).toEqual(["Pixel 8"]);
+      expect(names(await browse(`category=${phone._id}&f[ram]=4 GB,8 GB&sort=price-low`))).toEqual(["Galaxy A15", "Pixel 8"]);
+      expect(names(await browse("f[ram]=16 GB"))).toEqual(["HP ProBook"]);
+      expect(names(await browse(`category=${phone._id}&f[screen-size]=6.3..7`))).toEqual(["Galaxy A15"]);
+      expect(names(await browse(`category=${phone._id}&f[network]=5G&f[brand]=Google`))).toEqual(["Pixel 8"]);
+      expect(names(await browse("q=intel"))).toEqual(["HP ProBook"]); // a searchable specification
+      expect(names(await browse("max=200000"))).toEqual(["Galaxy A15"]);
+      const paged = await browse("limit=2&page=2&sort=price-high");
+      expect([paged.total, paged.pages, names(paged)]).toEqual([3, 2, ["Galaxy A15"]]);
+      expect((await browse("category=no-such-category")).notFound).toBe(true);
+
+      const facets = (await request(app).get(`/api/categories/${phone.slug}/filters`)).body.filters;
+      expect(facets.find((f) => f.slug === "ram").values).toEqual([{ value: "4 GB", count: 1 }, { value: "8 GB", count: 1 }]);
+      expect(facets.find((f) => f.slug === "screen-size")).toEqual({ slug: "screen-size", name: "Screen Size", kind: "range", unit: "in", min: 6.2, max: 6.5 });
+      expect(facets.some((f) => f.slug === "camera")).toBe(false); // not a filter
+
+      // The product page carries its specifications and breadcrumb.
+      const page = (await request(app).get(`/api/products/${pixel._id}`)).body.product;
+      expect(page.categoryPath.map((c) => c.name)).toEqual(["Electronics & Technology", "Mobile Phones & Accessories"]);
+      expect(page.specifications.find((x) => x.slug === "screen-size").display).toBe("6.2 in");
+
+      // Comparison shows only comparable fields that one of them has.
+      const cmp = (await request(app).get(`/api/products/compare?ids=${a15._id},${pixel._id}`)).body;
+      expect(cmp.fields.map((f) => f.slug)).toEqual(["brand", "model", "condition", "ram", "storage", "battery-capacity", "screen-size", "operating-system", "network", "color"].filter((x) => x !== "operating-system"));
+      expect(cmp.products.map((p) => p.compare.ram)).toEqual(["4 GB", "8 GB"]);
+      expect((await request(app).get(`/api/products/compare?ids=${a15._id}`)).status).toBe(400);
+    });
+  });
+
   describe("seller collections", () => {
     test("a seller groups their own products; buyers see visible collections with live products", async () => {
       const phone = await cat("Electronics & Technology", "Mobile Phones & Accessories");
