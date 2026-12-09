@@ -3,6 +3,7 @@
 // promotions, payouts and purchases (staff only what their permissions
 // allow); admins search the whole platform; suppliers and affiliates their
 // own records. Each item carries the portal link it opens.
+const adminAccess = require("../services/adminAccess.service");
 const Order = require("../models/Order");
 const Product = require("../models/Product");
 const User = require("../models/User");
@@ -163,7 +164,12 @@ exports.portalSearch = async (req, res) => {
     const rx = { $regex: esc(term), $options: "i" };
     const role = req.user.role;
     let groups = [];
-    if (role === "super_admin") groups = await adminGroups(term, rx);
+    if (role === "super_admin") {
+      // A team member searches only what their role can open.
+      const need = { users: "users.view", vendors: "sellers.view", orders: "orders.view", products: "products.view", disputes: "disputes.view" };
+      const access = req.adminAccess || { full: true };
+      groups = (await adminGroups(term, rx)).filter((g) => adminAccess.allowed(need[g.key] || "OWNER_ONLY", access));
+    }
     else if (role === "vendor") groups = await vendorGroups(req, term, rx);
     else if (role === "supplier") groups = await supplierGroups(req, rx);
     else if (role === "affiliate") groups = await affiliateGroups(req, rx);

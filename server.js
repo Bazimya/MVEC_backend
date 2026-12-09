@@ -105,6 +105,7 @@ app.use("/api/webhooks", require("./src/routes/webhook.routes"));
 app.use("/api/vendor", require("./src/routes/vendor.service.routes"));
 app.use("/api/buyer", require("./src/routes/buyer.service.routes"));
 app.use("/api/admin", require("./src/routes/admin.monetization.routes"));
+app.use("/api/admin/team", require("./src/routes/admin.team.routes"));
 app.use("/api/admin/disbursements", require("./src/routes/admin.disbursement.routes"));
 app.use("/api/admin/payouts", require("./src/routes/admin.payout.routes"));
 app.use("/api/admin/vendor-payouts", require("./src/routes/vendorPayoutAdmin.routes"));

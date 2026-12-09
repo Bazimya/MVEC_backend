@@ -134,7 +134,9 @@ exports.getMe = async (req, res) => {
     const me = await User.findById(selfOf(req)._id);
     if (!me) return res.status(404).json({ message: "Account not found." });
     const staffDetails = await getStaffDetailsForUser(me._id);
-    return res.status(200).json({ user: buildUserResponse(me, staffDetails) });
+    const user = buildUserResponse(me, staffDetails);
+    if (me.role === "super_admin") user.adminAccess = await describeAdminAccess(me);
+    return res.status(200).json({ user });
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }
@@ -213,7 +215,7 @@ exports.updateAccount = async (req, res) => {
     const staffDetails = await getStaffDetailsForUser(me._id);
     return res.status(200).json({
       message: identityChanges.length ? `Profile saved. Use your new ${identityChanges.join(" or ")} next time you sign in.` : "Profile saved.",
-      user: buildUserResponse(me, staffDetails),
+      user: Object.assign(buildUserResponse(me, staffDetails), me.role === "super_admin" ? { adminAccess: await describeAdminAccess(me) } : {}),
     });
   } catch (error) {
     if (error.code === 11000) return res.status(409).json({ message: "That email or phone is already in use." });
@@ -244,9 +246,21 @@ exports.logoutAll = async (req, res) => {
     return res.status(500).json({ message: error.message });
   }
 };
+// What an administrator may do, for the dashboard's menus. The server enforces it on every request.
+const describeAdminAccess = async (user) => {
+  if (user.role !== "super_admin") return null;
+  const adminAccess = require("../services/adminAccess.service");
+  const member = await require("../models/AdminMember").findOne({ user: user._id });
+  const a = adminAccess.accessOf(member);
+  const paused = Boolean(member && member.status !== "ACTIVE");
+  return { full: paused ? false : a.full, roleKey: a.roleKey, roleName: a.roleName, permissions: paused ? [] : a.permissions, paused };
+};
+exports.describeAdminAccess = describeAdminAccess;
+
 const buildAuthenticatedUserResponse = async (user, staffDetails = null) => {
   const details = staffDetails || await getStaffDetailsForUser(user._id);
   const response = buildUserResponse(user, details);
+  if (user.role === "super_admin") response.adminAccess = await describeAdminAccess(user);
   if (user.role === "vendor" || user.role === "supplier") {
     const Profile = user.role === "vendor" ? Vendor : Supplier;
     let profile = await Profile.findOne({ user: user._id }).lean();

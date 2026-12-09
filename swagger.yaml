@@ -557,6 +557,99 @@ paths:
         '200':
           description: Applied and recorded
 
+  /admin/team:
+    get:
+      summary: The admin team, role templates and the permission catalog
+      description: Needs the "Manage the admin team" permission (admins.manage). Administrators from before the team feature appear as Super Admins with full access.
+      tags: [Admin team]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: "{ members, groups, roles, viewer }"
+        '403':
+          description: The role does not include managing the admin team
+    post:
+      summary: Add a team member with a role template or a custom role
+      description: |
+        roleKey is a template (SUPER_ADMIN, OPERATIONS_MANAGER, ONBOARDING_OFFICER, FINANCE_OFFICER, SUPPORT_AGENT,
+        TRUST_SAFETY_OFFICER, DISPUTES_RETURNS_OFFICER, CATALOGUE_MODERATOR, MARKETING_MANAGER, ANALYST_AUDITOR) or CUSTOM
+        with a roleName. permissions (list of keys, or a key->boolean map) starts from the template when omitted;
+        the view permissions a manage permission needs are added. Needs the acting admin's own password (currentPassword).
+        Only a Super Admin can create a Super Admin or grant admins.manage.
+      tags: [Admin team]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, phone, roleKey, currentPassword]
+              properties:
+                name: { type: string }
+                email: { type: string }
+                phone: { type: string }
+                password:
+                  type: string
+                  description: Optional temporary password (min 8). Without one the member is emailed how to choose their own.
+                roleKey: { type: string }
+                roleName: { type: string, description: Required when roleKey is CUSTOM }
+                permissions:
+                  type: array
+                  items: { type: string }
+                currentPassword: { type: string }
+      responses:
+        '201':
+          description: Created
+        '403':
+          description: Wrong password, or the acting admin may not grant that much
+  /admin/team/{id}:
+    put:
+      summary: Change a member's details, role or permissions
+      description: Only the fields sent change. Changing the role without permissions resets to the template; permissions alone keep the role. Access changes need currentPassword. Nobody changes their own access.
+      tags: [Admin team]
+      security:
+        - BearerAuth: []
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Saved
+  /admin/team/{id}/status:
+    post:
+      summary: Pause or resume a member ({ active, currentPassword })
+      tags: [Admin team]
+      security:
+        - BearerAuth: []
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Changed
+  /admin/team/{id}/access:
+    post:
+      summary: Remove or restore a member's admin access ({ active, currentPassword })
+      description: Removing blocks the account; the saved role and permissions are kept, so restoring brings back the same access.
+      tags: [Admin team]
+      security:
+        - BearerAuth: []
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Changed
+  /admin/team/activity:
+    get:
+      summary: Audited actions by administrators (?memberId=&limit=)
+      tags: [Admin team]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: "{ activity: [...] }"
+
   /orders/{id}:
     get:
       summary: Get Order Details by ID

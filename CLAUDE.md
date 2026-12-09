@@ -120,9 +120,21 @@ This is KitchenLink's delivery-worker model, with one job per seller parcel.
 - Your own messages never count as unread.
 - `updateMany` with `$addToSet`/`$push`/`$pull` updates row by row in `database/mongoose-compat/model.js`: a bulk UPDATE used to replace the whole array.
 
+## Admin team and permissions (`services/adminAccess.service.js`, `/api/admin/team`)
+
+- An administrator is a `super_admin` user. **No `admin_members` row (or the SUPER_ADMIN role) = full access**, so every administrator from before the feature works as before. A row with another role restricts them to its saved `permissions` (a list of keys such as `payouts.approve`). `status` ACTIVE/SUSPENDED is "pause"; "remove access" blocks the user and keeps the row, so a restored member gets the same access back and never becomes a full admin by accident.
+- `middleware/auth.middleware.js` `protect` calls `applyAdminAccess` for every `super_admin` request (like `applyStaffAccess` for seller staff). It asks `requiredPermission(method, req.originalUrl, body)`, which reads the one rule table in the service: a permission key, `{any}`, `{all}`, `ALWAYS` or `OWNER_ONLY`. **Unlisted `/api/admin/*` routes and unlisted writes are OWNER_ONLY** (full Super Admins), unlisted reads are public/own data. A paused member keeps `/api/auth/*` and their own notifications and nothing administrative.
+- **A new admin endpoint needs a rule in `adminAccess.service.js` RULES** (and a line in `middleware/adminAudit.js`). `tests/integration/admin.team.test.js` walks every router and fails for any route reachable by `super_admin` that has no rule or reviewed reason (`authorize()` tags its roles on `.roles` for this).
+- Permissions are grouped like the dashboard (`GROUPS`); a manage permission lists the view permission it needs (`requires`) and `normalize()` adds it. `ROLES` are templates: SUPER_ADMIN, OPERATIONS_MANAGER, ONBOARDING_OFFICER, FINANCE_OFFICER, SUPPORT_AGENT, TRUST_SAFETY_OFFICER, DISPUTES_RETURNS_OFFICER, CATALOGUE_MODERATOR, MARKETING_MANAGER, ANALYST_AUDITOR. A custom role is `roleKey: "CUSTOM"` + `roleName` + its own permissions, stored on the member.
+- Team rules (`controllers/admin.team.controller.js`): nobody changes their own access; only a full Super Admin creates or changes a Super Admin or grants `admins.manage`; a delegated manager can only grant permissions they have; access changes need the acting admin's own password; at least one active full Super Admin always remains. The controller sets `res.locals.auditAction/auditDetail` so the audit log says who changed what (added/removed permissions).
+- `adminUpdateUser` refuses a restricted member changing an administrator's account (an "edit users" permission must not become an account takeover). `POST /api/users/admins` and `/users/:id/admin-access` stay, for full Super Admins only.
+- `GET /api/admin/attention` and the portal search only list what the member may open. `/auth/me` and sign-in carry `adminAccess { full, roleKey, roleName, permissions, paused }` for the website's menus.
+- There is no admin permission for product moderation: listings go live when the seller is verified (`sellers.manage`). `users.edit`, `escrow.manage`, `reconcile.run` and `subscriptions.manage` guard real endpoints that the website has no button for yet.
+
 ## Conventions
 
 - Errors are `{ message }` in plain words people can act on (`middleware/friendlyErrors.js` adds a support reference to 5xx errors).
 - Throw `Object.assign(new Error(msg), { statusCode })` from services. Controllers send `error.statusCode || 500`.
 - Uploads (`routes/upload.routes.js`) go through multer. Each file's first bytes must match its declared image type, and `utils/imageMetadata.js` strips its EXIF data, GPS included, before saving.
+- Rate limits (`middleware/rateLimits.js`) are per client IP, so a server behind Caddy needs `TRUST_PROXY=1` (a live server warns without it). Password sign-in only counts wrong attempts (`skipSuccessfulRequests`); Google sign-in counts every call because it can create an account. `RATE_LIMITS=on` turns the limits on inside a test (`tests/rateLimits.test.js`).
 - Admin changes are written to the audit log by `middleware/adminAudit.js`. Add a line there for each new admin endpoint.

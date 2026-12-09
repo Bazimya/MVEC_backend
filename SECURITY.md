@@ -29,7 +29,7 @@ Optional, and the server warns when they're missing:
 - a payment gateway (`MOMO_BASE_URL`, `AIRTEL_GATEWAY_BASE_URL`, Paypack, Flutterwave or KPay keys)
 - email (`EMAIL_USER`, `EMAIL_PASS`)
 
-Behind a load balancer, set `TRUST_PROXY=1` so rate limits see real client addresses.
+Behind a reverse proxy (Caddy on the VPS: exactly one hop), set `TRUST_PROXY=1`. Without it every visitor reaches Node from the proxy's address, so ALL visitors share one sign-up budget (5 an hour) and one sign-in budget, and a live server warns at startup. Never set it to `true`, and don't trust a header the visitor can write: with `1`, Express uses the last `X-Forwarded-For` entry, which Caddy writes.
 
 ## What protects what
 

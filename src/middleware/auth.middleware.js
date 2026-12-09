@@ -3,6 +3,8 @@ const User = require("../models/User"); // Adjust path to your User model
 const Staff = require("../models/Staff");
 const StaffActivity = require("../models/StaffActivity");
 const staffAccess = require("../services/staffAccess.service");
+const adminAccess = require("../services/adminAccess.service");
+const AdminMember = require("../models/AdminMember");
 
 const ACTIVE_TOUCH_MS = 5 * 60 * 1000;
 
@@ -51,6 +53,33 @@ async function applyStaffAccess(req, res) {
         path: url.split("?")[0].slice(0, 300), statusCode: res.statusCode,
       }).catch(() => {});
     });
+  }
+  return undefined;
+}
+
+// An administrator with a restricting `admin_members` row may only do what the
+// role allows (the table of rules is in adminAccess.service.js). Admins with no
+// row, or with the Super Admin role, keep full access. Returns a response when
+// access is denied, otherwise undefined.
+async function applyAdminAccess(req, res) {
+  const member = await AdminMember.findOne({ user: req.user._id });
+  const paused = Boolean(member && member.status !== "ACTIVE");
+  // A paused admin keeps their own account (profile, notifications) but no admin permission at all.
+  const acc = adminAccess.accessOf(member);
+  const effective = paused ? { ...acc, full: false, permissions: [] } : acc;
+  if (!effective.full) {
+    const required = adminAccess.requiredPermission(req.method, req.originalUrl, req.body);
+    if (!adminAccess.allowed(required, effective)) {
+      return paused
+        ? res.status(403).json({ message: "Your admin access is paused. Ask a Super Admin to resume it.", code: "ADMIN_PAUSED" })
+        : res.status(403).json({ message: adminAccess.deniedMessage(required), code: "ADMIN_PERMISSION" });
+    }
+  }
+  req.adminMember = member || null;
+  req.adminAccess = effective;
+  const now = Date.now();
+  if (member && !paused && (!member.lastActiveAt || now - new Date(member.lastActiveAt).getTime() > ACTIVE_TOUCH_MS)) {
+    AdminMember.updateOne({ _id: member._id }, { $set: { lastActiveAt: new Date(now) } }).catch(() => {});
   }
   return undefined;
 }
@@ -109,6 +138,12 @@ exports.protect = async (req, res, next) => {
         if (denied) return denied;
       }
 
+      // 5. Team administrators are limited to their role's permissions.
+      if (req.user.role === "super_admin") {
+        const denied = await applyAdminAccess(req, res);
+        if (denied) return denied;
+      }
+
       // Proceed to the next middleware or controller
       req.authenticated = true;
       return next();
@@ -142,7 +177,7 @@ exports.optionalProtect = async (req, res, next) => {
 
 // Restrict endpoint access to specific roles
 exports.authorize = (...roles) => {
-  return (req, res, next) => {
+  const check = (req, res, next) => {
     const isAdminSeller = req.user.role === "super_admin" && req.user.isSellerEnabled;
     if (!roles.includes(req.user.role) && !(isAdminSeller && roles.includes("vendor"))) {
       return res.status(403).json({
@@ -151,6 +186,8 @@ exports.authorize = (...roles) => {
     }
     next();
   };
+  check.roles = roles; // read by tests that check every admin route has a permission rule
+  return check;
 };
 
 exports.requireOnboarded = async (req, res, next) => {

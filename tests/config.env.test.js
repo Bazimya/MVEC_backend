@@ -6,6 +6,7 @@ const safe = {
   JWT_SECRET: "a".repeat(48),
   DB_PASSWORD: "db-pass",
   FRONTEND_URL: "https://ikiguzi.com",
+  TRUST_PROXY: "1", // behind Caddy: without it every visitor shares one rate-limit budget
   SMS_PROVIDER: "pindo",
   PINDO_API_TOKEN: "token",
   MOMO_BASE_URL: "https://momo.example",

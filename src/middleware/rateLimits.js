@@ -1,24 +1,31 @@
 // Request limits for endpoints attackers like to hammer: guessing passwords
 // or codes, creating accounts, and spamming payment prompts or orders.
-// Limits are per client IP (set TRUST_PROXY=1 behind a load balancer so the
-// real client IP is used). Tests run with NODE_ENV=test and skip the limits;
-// RATE_LIMITS=off does the same for local end-to-end runs (never in production).
+// Limits are per client IP. BEHIND A PROXY (Caddy, a load balancer) TRUST_PROXY=1
+// MUST be set, or every visitor shares the proxy's address and therefore ONE
+// budget: five sign-ups an hour for the whole site. Tests run with NODE_ENV=test
+// and skip the limits (RATE_LIMITS=on turns them back on for a test of the limits
+// themselves); RATE_LIMITS=off skips them for local end-to-end runs (never in production).
 const { isLive, isTest } = require("../config/env");
 const rateLimit = require("express-rate-limit");
 
-const make = (windowMinutes, limit, message) =>
+const make = (windowMinutes, limit, message, options = {}) =>
   rateLimit({
     windowMs: windowMinutes * 60 * 1000,
     limit,
     standardHeaders: "draft-7",
     legacyHeaders: false,
-    skip: () => isTest() || (process.env.RATE_LIMITS === "off" && !isLive()),
+    skip: () => process.env.RATE_LIMITS !== "on" && (isTest() || (process.env.RATE_LIMITS === "off" && !isLive())),
     message: { message },
+    ...options,
   });
 
 module.exports = {
-  // Wrong passwords: 10 tries per 15 minutes.
-  login: make(15, 10, "Too many sign-in attempts. Wait 15 minutes and try again."),
+  // Wrong passwords: 10 tries per 15 minutes. A sign-in that works doesn't use up the
+  // budget, so people logging in correctly can never lock each other (or themselves) out.
+  login: make(15, 10, "Too many sign-in attempts. Wait 15 minutes and try again.", { skipSuccessfulRequests: true }),
+  // Google sign-in can create an account (a first-time Google user), so every call counts,
+  // successful or not, exactly as the sign-in limit did before.
+  googleLogin: make(15, 10, "Too many sign-in attempts. Wait 15 minutes and try again."),
   // Account creation: 5 per hour from one connection.
   register: make(60, 5, "Too many accounts created from this connection. Try again later."),
   // Codes sent by SMS or email cost money and can be abused: 5 per 15 minutes.
