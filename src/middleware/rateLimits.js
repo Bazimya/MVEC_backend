@@ -3,22 +3,24 @@
 // Limits are per client IP (set TRUST_PROXY=1 behind a load balancer so the
 // real client IP is used). Tests run with NODE_ENV=test and skip the limits;
 // RATE_LIMITS=off does the same for local end-to-end runs (never in production).
-const { isLive, isTest } = require("../config/env");
+const { isLive, isTest, loginLockoutEnabled } = require("../config/env");
 const rateLimit = require("express-rate-limit");
 
-const make = (windowMinutes, limit, message) =>
+const make = (windowMinutes, limit, message, { applies = () => true } = {}) =>
   rateLimit({
     windowMs: windowMinutes * 60 * 1000,
     limit,
     standardHeaders: "draft-7",
     legacyHeaders: false,
-    skip: () => isTest() || (process.env.RATE_LIMITS === "off" && !isLive()),
+    skip: () => isTest() || (process.env.RATE_LIMITS === "off" && !isLive()) || !applies(),
     message: { message },
   });
 
 module.exports = {
-  // Wrong passwords: 10 tries per 15 minutes.
-  login: make(15, 10, "Too many sign-in attempts. Wait 15 minutes and try again."),
+  // Wrong passwords: 10 tries per 15 minutes. Always on for a live server; a
+  // development server skips it so testers can retry at once (LOGIN_LOCKOUT=on
+  // turns it back on there). Password check itself is unchanged.
+  login: make(15, 10, "Too many sign-in attempts. Wait 15 minutes and try again.", { applies: () => loginLockoutEnabled() }),
   // Account creation: 5 per hour from one connection.
   register: make(60, 5, "Too many accounts created from this connection. Try again later."),
   // Codes sent by SMS or email cost money and can be abused: 5 per 15 minutes.

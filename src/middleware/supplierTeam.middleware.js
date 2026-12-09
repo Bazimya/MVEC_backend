@@ -1,20 +1,13 @@
 const SupplierTeamMember = require("../models/SupplierTeamMember");
 const Supplier = require("../models/Supplier");
+const supplierAccess = require("../services/supplierAccess.service");
 
-// What each supplier team role is allowed to DO. Reading (GET) is always
-// allowed; these capabilities only guard mutations. The supplier account owner
-// is never restricted (handled below).
-const CAPABILITIES_BY_ROLE = {
-  OPERATIONS: ["catalog", "inventory", "supply", "analytics"],
-  WAREHOUSE: ["inventory", "supply"],
-  FULFILMENT: ["supply"],
-  FINANCE: ["finance", "analytics"],
-  VIEWER: [],
-};
-
-// Staff/team members of a supplier may only perform the actions their team
-// role allows. Owners (and super_admins) always pass.
+// Supplier team members may only do what their access allows (their own list,
+// or their role's preset: services/supplierAccess.service.js). The supplier
+// account owner always passes. `capability` is a key or an array (any of).
+// Used on every supplier write, and on the reads that expose money or the team.
 exports.checkSupplierPermission = (capability) => {
+  const needed = Array.isArray(capability) ? capability : [capability];
   return async (req, res, next) => {
     try {
       if (!req.user || req.user.role !== "supplier") return next();
@@ -22,21 +15,24 @@ exports.checkSupplierPermission = (capability) => {
       const ownedProfile = await Supplier.findOne({ user: req.user._id }).select("_id");
       if (ownedProfile) return next(); // the supplier account owner
 
-      const membership = await SupplierTeamMember.findOne({
+      const membership = req.supplierMember || await SupplierTeamMember.findOne({
         $or: [{ user: req.user._id }, { user_id: req.user._id }],
         status: "ACTIVE",
       });
-      if (!membership) {
+      if (!membership || membership.status !== "ACTIVE") {
         return res.status(403).json({ message: "Access denied: you are not an active member of this supplier team." });
       }
 
-      const allowed = CAPABILITIES_BY_ROLE[membership.role] || [];
-      if (!allowed.includes(capability)) {
+      const mine = supplierAccess.permissionsOf(membership);
+      if (!needed.some((key) => mine.includes(key))) {
+        const label = Object.fromEntries(supplierAccess.PERMISSIONS)[needed[0]] || "this area";
         return res.status(403).json({
-          message: `Access denied: your team role (${membership.role}) is not allowed to perform this action.`,
+          message: `Your team access doesn't include ${label}. Ask the supplier account owner.`,
+          code: "STAFF_PERMISSION",
         });
       }
 
+      req.supplierMember = membership;
       req.supplierTeamRole = membership.role;
       return next();
     } catch (error) {

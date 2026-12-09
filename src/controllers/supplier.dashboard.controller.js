@@ -4,6 +4,8 @@ const User = require("../models/User");
 const crypto = require("crypto");
 const Supplier = require("../models/Supplier");
 const SupplierTeamMember = require("../models/SupplierTeamMember");
+const SupplierTeamActivity = require("../models/SupplierTeamActivity");
+const supplierAccess = require("../services/supplierAccess.service");
 const SupplierReview = require("../models/SupplierReview");
 const WholesaleOrder = require("../models/WholesaleOrder");
 const VendorWallet = require("../models/VendorWallet");
@@ -582,20 +584,100 @@ exports.adminUpdatePayout = async (req, res) => {
   }
 };
 
+// ─── Team / Staff ────────────────────────────────────────────────────────────
+// Same experience as the seller's Team page (controllers/staff.controller.js),
+// with supplier roles and access (services/supplierAccess.service.js). Every
+// query is scoped to the caller's own supplier (findSupplier), never to an id
+// from the request. The owner always may; a team member needs "team" access
+// (route guard), can't change themselves, and can only manage people whose
+// access they have themselves (so they can't take over a broader account).
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const roleLabel = (role) => supplierAccess.ROLE_LABEL[role] || role;
+
+/** "0788123456" for a valid Rwandan mobile number, null otherwise. */
+function cleanPhone(value) {
+  const formatted = formatRwandanPhone(String(value || "").trim());
+  return formatted ? `0${formatted.slice(3)}` : null;
+}
+
+function memberDto(member) {
+  const permissions = supplierAccess.permissionsOf(member);
+  return {
+    _id: member._id,
+    id: member._id,
+    name: member.fullName,
+    fullName: member.fullName,
+    email: member.email || "",
+    phone: member.phone || null,
+    role: member.role,
+    status: member.status,
+    active: member.status === "ACTIVE",
+    permissions,
+    permissionsMap: supplierAccess.asMap(permissions),
+    customized: !supplierAccess.sameAsPreset(member.role, permissions),
+    lastActiveAt: member.lastActiveAt || null,
+    createdAt: member.createdAt,
+  };
+}
+
+/** Why the caller may not manage `target` (or hand out `nextPermissions`), or null. */
+function teamActorProblem(req, target, nextPermissions) {
+  const actor = req.supplierMember;
+  if (!actor) return null; // the owner
+  if (target && String(target._id) === String(actor._id)) return "You can't change your own access. Ask the account owner.";
+  const mine = supplierAccess.permissionsOf(actor);
+  if (target && supplierAccess.permissionsOf(target).some((k) => !mine.includes(k))) {
+    return "This team member has access you don't have. Ask the account owner.";
+  }
+  if (nextPermissions && nextPermissions.some((k) => !mine.includes(k))) return "You can only give access you have yourself.";
+  return null;
+}
+
+function logTeam(req, supplier, member, action, detail = "") {
+  return SupplierTeamActivity.create({
+    supplier: supplier._id,
+    user: req.user._id,
+    actorMember: req.supplierMember?._id,
+    member: member?._id,
+    action,
+    detail: String(detail).slice(0, 300),
+  }).catch((error) => console.error("Supplier team activity not saved:", error.message));
+}
+
+async function findMember(req, supplier) {
+  if (!orm.Types.ObjectId.isValid(req.params.memberId)) return null;
+  return SupplierTeamMember.findOne({ _id: req.params.memberId, supplier: supplier._id });
+}
+
 exports.getTeam = async (req, res) => {
   try {
     const supplier = await findSupplier(req.user._id);
-    const members = await SupplierTeamMember.find({ supplier: supplier._id }).sort({ createdAt: 1 }).lean();
-    const owner = {
-      _id: req.user._id,
-      fullName: req.user.Fullname,
-      phone: req.user.phone || supplier.phone,
-      email: req.user.email || supplier.email,
+    const [members, owner] = await Promise.all([
+      SupplierTeamMember.find({ supplier: supplier._id }).sort({ createdAt: 1 }).lean(),
+      User.findById(supplier.user).select("Fullname email phone createdAt"),
+    ]);
+    const ownerRow = {
+      _id: supplier.user,
+      name: owner?.Fullname || supplier.businessName,
+      fullName: owner?.Fullname || supplier.businessName,
+      email: owner?.email || supplier.email || "",
+      phone: owner?.phone || supplier.phone || null,
       role: "OWNER",
       status: "ACTIVE",
-      createdAt: req.user.createdAt,
+      active: true,
+      permissions: supplierAccess.KEYS,
+      createdAt: owner?.createdAt,
     };
-    return res.json({ members: [owner, ...members] });
+    const staff = [ownerRow, ...members.map(memberDto)];
+    const actor = req.supplierMember;
+    return res.json({
+      staff,
+      members: staff, // older clients
+      roles: supplierAccess.ROLES.map((key) => ({ key, label: roleLabel(key), permissions: supplierAccess.ROLE_PRESETS[key] })),
+      permissions: supplierAccess.PERMISSIONS.map(([key, label]) => ({ key, label })),
+      viewer: actor ? { staffId: actor._id, permissionsMap: supplierAccess.asMap(supplierAccess.permissionsOf(actor)) } : { owner: true },
+    });
   } catch (error) {
     return sendError(res, error);
   }
@@ -605,13 +687,15 @@ exports.getTeamSummary = async (req, res) => {
   try {
     const supplier = await findSupplier(req.user._id);
     const members = await SupplierTeamMember.find({ supplier: supplier._id }).lean();
-    const all = [{ role: "OWNER", status: "ACTIVE" }, ...members];
+    const weekAgo = Date.now() - 7 * 86400000;
     return res.json({
       summary: {
-        total: all.length,
-        active: all.filter((member) => member.status === "ACTIVE").length,
-        invited: all.filter((member) => member.status === "INVITED").length,
-        suspended: all.filter((member) => member.status === "SUSPENDED").length,
+        // The owner is not counted, as on the Team page.
+        total: members.length,
+        active: members.filter((m) => m.status === "ACTIVE").length,
+        invited: members.filter((m) => m.status === "INVITED").length,
+        suspended: members.filter((m) => m.status === "SUSPENDED").length,
+        activeThisWeek: members.filter((m) => m.lastActiveAt && new Date(m.lastActiveAt).getTime() >= weekAgo).length,
       },
     });
   } catch (error) {
@@ -620,30 +704,64 @@ exports.getTeamSummary = async (req, res) => {
 };
 
 exports.addTeamMember = async (req, res) => {
+  let createdUser;
   try {
     const supplier = await findSupplier(req.user._id);
-    const fullName = String(req.body.fullName || "").trim();
-    const phone = String(req.body.phone || "").trim();
+    const fullName = String(req.body.name ?? req.body.fullName ?? "").trim();
     const email = String(req.body.email || "").trim().toLowerCase();
+    const phone = cleanPhone(req.body.phone);
     const password = req.body.password;
     const role = String(req.body.role || "VIEWER").toUpperCase();
-    const allowedRoles = ["OPERATIONS", "WAREHOUSE", "FULFILMENT", "FINANCE", "VIEWER"];
-    if (!fullName || !phone || !email || typeof password !== "string") return res.status(400).json({ message: "Full name, phone, email, and password are required." });
-    if (password.length < 8) return res.status(400).json({ message: "Password must be at least 8 characters." });
-    if (!allowedRoles.includes(role)) return res.status(400).json({ message: "Choose a supported staff role." });
-    if (await User.findOne({ email })) return res.status(409).json({ message: "An account with this email already exists." });
-    const user = await User.create({ Fullname: fullName, email, phone, password: await bcrypt.hash(password, 10), gender: "other", role: "supplier", isSupplierStaff: true, status: "ACTIVE" });
+
+    if (!fullName) return res.status(400).json({ message: "Enter the team member's full name." });
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ message: "Enter a valid email address. They use it to sign in." });
+    if (!phone) return res.status(400).json({ message: "Enter a valid Rwandan mobile number, for example 0788 123 456." });
+    if (typeof password !== "string" || password.length < 8) return res.status(400).json({ message: "The temporary password must be at least 8 characters." });
+    if (!supplierAccess.ROLES.includes(role)) return res.status(400).json({ message: "Choose a supported staff role." });
+
+    const permissions = supplierAccess.normalize(role, req.body.permissions);
+    const problem = teamActorProblem(req, null, permissions);
+    if (problem) return res.status(403).json({ message: problem });
+
+    const [byEmail, byPhone] = await Promise.all([
+      User.findOne({ email }).select("+isSupplierStaff"),
+      User.findOne({ phone }).select("_id"),
+    ]);
+    // Someone removed from a supplier team earlier can be added back with the same email.
+    const returning = byEmail && byEmail.isSupplierStaff && !(await SupplierTeamMember.exists({ user: byEmail._id }));
+    if (byEmail && !returning) return res.status(409).json({ message: "An account with this email already exists." });
+    if (byPhone && String(byPhone._id) !== String(byEmail?._id)) return res.status(409).json({ message: "An account with this phone number already exists." });
+
+    let user;
+    if (returning) {
+      byEmail.Fullname = fullName;
+      byEmail.phone = phone;
+      byEmail.password = await bcrypt.hash(password, 10);
+      byEmail.lastPasswordChangeAt = new Date();
+      byEmail.status = "ACTIVE";
+      byEmail.companyName = supplier.businessName;
+      await byEmail.save();
+      user = byEmail;
+    } else {
+      createdUser = await User.create({
+        Fullname: fullName, email, phone, password: await bcrypt.hash(password, 10), gender: "other",
+        role: "supplier", companyName: supplier.businessName, isSupplierStaff: true, status: "ACTIVE",
+      });
+      user = createdUser;
+    }
     const member = await SupplierTeamMember.create({
-      supplier: supplier._id,
-      user: user._id,
-      fullName,
-      phone,
-      email,
-      role,
-      note: String(req.body.note || "").trim(),
+      supplier: supplier._id, user: user._id, fullName, phone, email, role, permissions, status: "ACTIVE",
     });
-    return res.status(201).json({ member: { ...member.toObject(), user: user._id } });
+    await logTeam(req, supplier, member, "Added a team member", `${fullName} · ${roleLabel(role)}`);
+    return res.status(201).json({
+      message: returning ? "Team member added back with a new password." : "Staff account created successfully.",
+      member: memberDto(member),
+    });
   } catch (error) {
+    if (createdUser) await User.deleteOne({ _id: createdUser._id }).catch(() => {});
+    if (error.code === 11000 || error.name === "SequelizeUniqueConstraintError") {
+      return res.status(409).json({ message: "An account with this email or phone number already exists." });
+    }
     return sendError(res, error);
   }
 };
@@ -651,26 +769,76 @@ exports.addTeamMember = async (req, res) => {
 exports.updateTeamMember = async (req, res) => {
   try {
     const supplier = await findSupplier(req.user._id);
-    const member = await SupplierTeamMember.findOne({ _id: req.params.memberId, supplier: supplier._id });
+    const member = await findMember(req, supplier);
     if (!member) return res.status(404).json({ message: "Team member not found." });
-    if (member.user) await User.findByIdAndUpdate(member.user, { status: "SUSPEND" });
-    const allowedRoles = ["OPERATIONS", "WAREHOUSE", "FULFILMENT", "FINANCE", "VIEWER"];
-    const allowedStatuses = ["ACTIVE", "INVITED", "SUSPENDED"];
+    const targetProblem = teamActorProblem(req, member);
+    if (targetProblem) return res.status(403).json({ message: targetProblem });
+
+    const changes = [];
+    const userSet = {};
+    if (req.body.email !== undefined && String(req.body.email).trim().toLowerCase() !== String(member.email || "").toLowerCase()) {
+      return res.status(400).json({ message: "The email is their login and can't be changed. Remove them and add them again with the new email." });
+    }
+    const nameIn = req.body.name ?? req.body.fullName;
+    if (nameIn !== undefined || req.body.phone !== undefined) {
+      const name = String(nameIn ?? member.fullName).trim();
+      if (!name) return res.status(400).json({ message: "Name can't be empty." });
+      let phone = member.phone;
+      if (req.body.phone !== undefined) {
+        phone = cleanPhone(req.body.phone);
+        if (!phone) return res.status(400).json({ message: "Enter a valid Rwandan mobile number, for example 0788 123 456." });
+        const taken = await User.findOne({ phone }).select("_id");
+        if (taken && String(taken._id) !== String(member.user)) return res.status(409).json({ message: "An account with this phone number already exists." });
+      }
+      if (name !== member.fullName || phone !== member.phone) {
+        member.fullName = name;
+        member.phone = phone;
+        Object.assign(userSet, { Fullname: name, phone });
+        changes.push(["Edited team member details", name]);
+      }
+    }
+
     if (req.body.role !== undefined) {
       const role = String(req.body.role).toUpperCase();
-      if (!allowedRoles.includes(role)) return res.status(400).json({ message: "Choose a supported staff role." });
-      member.role = role;
+      if (!supplierAccess.ROLES.includes(role)) return res.status(400).json({ message: "Choose a supported staff role." });
+      if (role !== member.role) {
+        changes.push(["Changed a team member's role", `${member.fullName}: ${roleLabel(member.role)} → ${roleLabel(role)}`]);
+        member.role = role;
+        // A new role starts from its preset unless access is sent too.
+        if (req.body.permissions === undefined) member.permissions = supplierAccess.normalize(role);
+      }
     }
-    if (req.body.status !== undefined) {
-      const status = String(req.body.status).toUpperCase();
-      if (!allowedStatuses.includes(status)) return res.status(400).json({ message: "Choose a supported staff status." });
-      member.status = status;
+    if (req.body.permissions !== undefined) {
+      const before = supplierAccess.permissionsOf(member);
+      const next = supplierAccess.normalize(member.role, req.body.permissions);
+      member.permissions = next;
+      if (before.join() !== next.join()) {
+        const label = Object.fromEntries(supplierAccess.PERMISSIONS);
+        changes.push(["Changed a team member's access", `${member.fullName}: ${next.map((k) => label[k].split(/[(&,]/)[0].trim()).join(", ") || "view only"}`]);
+      }
     }
-    for (const field of ["fullName", "phone", "email", "note"]) {
-      if (req.body[field] !== undefined) member[field] = String(req.body[field]).trim();
+    const grantProblem = teamActorProblem(req, null, supplierAccess.permissionsOf(member));
+    if (grantProblem) return res.status(403).json({ message: grantProblem });
+
+    if (req.body.status !== undefined || req.body.active !== undefined) {
+      const active = req.body.active !== undefined ? req.body.active === true : String(req.body.status).toUpperCase() === "ACTIVE";
+      if (req.body.active === undefined && !["ACTIVE", "SUSPENDED"].includes(String(req.body.status).toUpperCase())) {
+        return res.status(400).json({ message: "Choose a supported staff status." });
+      }
+      const status = active ? "ACTIVE" : "SUSPENDED";
+      if (status !== member.status) {
+        member.status = status;
+        userSet.status = active ? "ACTIVE" : "SUSPEND";
+        changes.push(active ? ["Restored a team member's access", member.fullName] : ["Suspended a team member", member.fullName]);
+      }
     }
+
     await member.save();
-    return res.json({ member });
+    if (member.user && Object.keys(userSet).length) {
+      await User.updateOne({ _id: member.user, isSupplierStaff: true }, { $set: userSet });
+    }
+    for (const [action, detail] of changes) await logTeam(req, supplier, member, action, detail);
+    return res.json({ message: "Team member updated.", member: memberDto(member) });
   } catch (error) {
     return sendError(res, error);
   }
@@ -679,9 +847,73 @@ exports.updateTeamMember = async (req, res) => {
 exports.removeTeamMember = async (req, res) => {
   try {
     const supplier = await findSupplier(req.user._id);
-    const member = await SupplierTeamMember.findOneAndDelete({ _id: req.params.memberId, supplier: supplier._id });
+    const member = await findMember(req, supplier);
     if (!member) return res.status(404).json({ message: "Team member not found." });
+    const problem = teamActorProblem(req, member);
+    if (problem) return res.status(403).json({ message: problem });
+
+    await SupplierTeamMember.deleteOne({ _id: member._id });
+    // Their login stops working at once (and every open session ends).
+    if (member.user) {
+      await User.updateOne({ _id: member.user, isSupplierStaff: true }, { $set: { status: "SUSPEND", tokensValidAfter: new Date() } });
+    }
+    await logTeam(req, supplier, member, "Removed a team member", member.fullName);
     return res.json({ message: "Team member removed." });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// @route POST /api/suppliers/me/team/:memberId/password
+exports.resetTeamPassword = async (req, res) => {
+  try {
+    const { password } = req.body;
+    if (typeof password !== "string" || password.length < 8) {
+      return res.status(400).json({ message: "The new password must be at least 8 characters." });
+    }
+    const supplier = await findSupplier(req.user._id);
+    const member = await findMember(req, supplier);
+    if (!member || !member.user) return res.status(404).json({ message: "Team member not found." });
+    const problem = teamActorProblem(req, member);
+    if (problem) return res.status(403).json({ message: problem });
+    // A new password also ends their open sessions.
+    await User.updateOne(
+      { _id: member.user, isSupplierStaff: true },
+      { $set: { password: await bcrypt.hash(password, 10), lastPasswordChangeAt: new Date() } },
+    );
+    await logTeam(req, supplier, member, "Set a new password for a team member", member.fullName);
+    return res.json({ message: "Password reset. Share the new password with your team member securely." });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// @route GET /api/suppliers/me/team/activity?memberId=&limit=
+exports.getTeamActivity = async (req, res) => {
+  try {
+    const supplier = await findSupplier(req.user._id);
+    const filter = { supplier: supplier._id };
+    const memberId = req.query.memberId || req.query.staffId;
+    // One member's activity: what they did and what was done to their access.
+    if (memberId && orm.Types.ObjectId.isValid(memberId)) filter.$or = [{ actorMember: memberId }, { member: memberId }];
+    const rows = await SupplierTeamActivity.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(limitFrom(req.query, 50, 200))
+      .populate("user", "Fullname email")
+      .lean();
+    return res.json({
+      activity: rows.map((a) => ({
+        id: a._id,
+        staffId: a.actorMember || null,
+        memberId: a.member || null,
+        byOwner: !a.actorMember,
+        name: a.user?.Fullname || (a.actorMember ? "Team member" : "Account owner"),
+        action: a.action,
+        detail: a.detail || "",
+        path: a.path || "",
+        at: a.createdAt,
+      })),
+    });
   } catch (error) {
     return sendError(res, error);
   }

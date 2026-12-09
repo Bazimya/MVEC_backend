@@ -52,6 +52,6 @@ Behind a load balancer, set `TRUST_PROXY=1` so rate limits see real client addre
 - Metadata is stripped before saving, so a phone photo's GPS location never goes public.
 - Files are public at `/uploads/<random name>`, so never accept identity documents through this route.
 
-**Rate limits** (`middleware/rateLimits.js`) apply to sign-in, sign-up, codes, payments, orders and rider registration. They're off only in tests.
+**Rate limits** (`middleware/rateLimits.js`) apply to sign-in, sign-up, codes, payments, orders and rider registration. They're off only in tests. The sign-in lockout (10 wrong passwords per 15 minutes on `/login`, `/google-login`, `/change-password`) is also skipped on a development server so testers can retry at once (`LOGIN_LOCKOUT=on` turns it back on there); a live server always has it, and `LOGIN_LOCKOUT` cannot switch it off (`loginLockoutEnabled` in `src/config/env.js`).
 
 **Admin actions** are written to the audit log (`middleware/adminAudit.js`).

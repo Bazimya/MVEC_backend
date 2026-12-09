@@ -294,12 +294,17 @@ const buildAuthenticatedUserResponse = async (user, staffDetails = null) => {
   }
 
   // Supplier team members have no Vendor/Supplier profile of their own either;
-  // expose their team role so the client can hide the sections that role is
-  // not allowed to use.
+  // expose their team role and access so the client can hide the sections they
+  // can't use (the server refuses them anyway).
   if (user.role === "supplier") {
     const teamMembership = await SupplierTeamMember.findOne({ user: user._id, status: "ACTIVE" }).lean();
     if (teamMembership) {
-      return { ...response, isSupplierStaff: true, supplierTeamRole: teamMembership.role };
+      return {
+        ...response,
+        isSupplierStaff: true,
+        supplierTeamRole: teamMembership.role,
+        supplierPermissions: require("../services/supplierAccess.service").permissionsOf(teamMembership),
+      };
     }
   }
 
@@ -537,7 +542,7 @@ exports.loginUser = async (req, res) => {
         : normalizedEmail
         ? { email: normalizedEmail }
         : { phone: { $in: phoneVariantsList } }
-    ).select("+isVendorStaff");
+    ).select("+isVendorStaff +isSupplierStaff");
 
     if (!user) {
       return res.status(400).json({ message: "Invalid email/phone or password" });
@@ -558,9 +563,11 @@ exports.loginUser = async (req, res) => {
     // Checked after the password, so a wrong guess can't learn that the account exists.
     if (user.status !== "ACTIVE") {
       return res.status(403).json({
-        message: user.isVendorStaff
-          ? "This account is suspended. Contact the store owner or Ikiguzi support."
-          : "This account is blocked or suspended. Contact Ikiguzi support.",
+        message: user.isSupplierStaff
+          ? "This account is suspended. Contact the supplier account owner."
+          : user.isVendorStaff
+            ? "This account is suspended. Contact the store owner or Ikiguzi support."
+            : "This account is blocked or suspended. Contact Ikiguzi support.",
         code: "ACCOUNT_BLOCKED",
       });
     }
