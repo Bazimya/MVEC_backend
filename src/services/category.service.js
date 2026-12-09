@@ -160,8 +160,14 @@ async function adminTree() {
   }]));
   const roots = [];
   for (const n of nodes.values()) (n.parentId && nodes.get(n.parentId) ? nodes.get(n.parentId).children : roots).push(n);
-  // Totals include subcategories.
-  const total = (n) => { n.totalProducts = n.productCount + n.children.reduce((s, c) => s + total(c), 0); return n.totalProducts; };
+  // Totals include subcategories: products, and distinct sellers.
+  const total = (n) => {
+    const set = new Set(sellers.get(n.id) || []);
+    n.totalProducts = n.productCount;
+    for (const c of n.children) { const sub = total(c); n.totalProducts += c.totalProducts; sub.forEach((v) => set.add(v)); }
+    n.sellerCount = set.size;
+    return set;
+  };
   roots.forEach(total);
   return roots;
 }
