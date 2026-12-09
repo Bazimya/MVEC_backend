@@ -22,8 +22,8 @@ router.get("/", supplier.getSuppliers);                    // GET /api/suppliers
 // ─── PRIVATE: SUPPLIER'S OWN WHOLESALE CATALOG ──────────────────────────────
 // NOTE: /me/* must be registered ahead of /:idOrSlug and /:id/products so that
 // "me" is interpreted as a self-reference instead of a supplier id.
-// Mutating routes are guarded by the caller's supplier team role: team members
-// only get what their role allows, the supplier owner always passes.
+// Mutating routes are guarded by the caller's team access (their own list, or
+// their role's preset): team members only get what it allows, the owner always passes.
 router.get("/me/products", protect, authorize("supplier"), supplier.getMyWholesaleProducts);
 // Plans (Free / Premium), shared with sellers. Closed until an admin opens them.
 router.get("/me/subscription", protect, authorize("supplier"), require("../controllers/monetization.controller").getVendorSubscription);
@@ -47,21 +47,27 @@ router.delete("/me/stores/:storeId", protect, authorize("supplier"), requireOnbo
 
 // Supplier dashboard: finance, analytics, operations, reviews and roster.
 router.get("/me/finance/summary", ...requireSupplier, dashboard.getFinanceSummary);
-router.get("/me/finance/ledger", ...requireSupplier, dashboard.getFinanceLedger);
-router.get("/me/finance/payouts", ...requireSupplier, dashboard.getPayouts);
+// The overview's totals stay open to the whole team; the money detail needs finance access.
+router.get("/me/finance/ledger", ...requireSupplier, checkSupplierPermission("finance"), dashboard.getFinanceLedger);
+router.get("/me/finance/payouts", ...requireSupplier, checkSupplierPermission("finance"), dashboard.getPayouts);
 router.post("/me/finance/payouts", ...requireSupplier, checkSupplierPermission("finance"), dashboard.requestPayout);
-router.get("/me/finance/analytics", ...requireSupplier, require("../services/plans.service").requireFeature("growthInsights"), dashboard.getAnalytics);
+router.get("/me/finance/analytics", ...requireSupplier, checkSupplierPermission(["analytics", "finance"]), require("../services/plans.service").requireFeature("growthInsights"), dashboard.getAnalytics);
 
 router.get("/me/deliveries", ...requireSupplier, dashboard.getDeliveries);
 router.get("/me/settlements", ...requireSupplier, dashboard.getSettlements);
 router.get("/me/delivery/summary", ...requireSupplier, dashboard.getDeliverySummary);
 
 
-router.get("/me/team", ...requireSupplier, dashboard.getTeam);
-router.get("/me/team/summary", ...requireSupplier, dashboard.getTeamSummary);
-router.post("/me/team", ...requireSupplier, checkSupplierPermission("team"), dashboard.addTeamMember);
-router.patch("/me/team/:memberId", ...requireSupplier, checkSupplierPermission("team"), dashboard.updateTeamMember);
-router.delete("/me/team/:memberId", ...requireSupplier, checkSupplierPermission("team"), dashboard.removeTeamMember);
+// Team / Staff: the owner, or a team member with "team" access (reads included:
+// the roster shows contact details and the activity log).
+const teamAccess = [...requireSupplier, checkSupplierPermission("team")];
+router.get("/me/team", ...teamAccess, dashboard.getTeam);
+router.get("/me/team/summary", ...teamAccess, dashboard.getTeamSummary);
+router.get("/me/team/activity", ...teamAccess, dashboard.getTeamActivity);
+router.post("/me/team", ...teamAccess, dashboard.addTeamMember);
+router.post("/me/team/:memberId/password", ...teamAccess, dashboard.resetTeamPassword);
+router.patch("/me/team/:memberId", ...teamAccess, dashboard.updateTeamMember);
+router.delete("/me/team/:memberId", ...teamAccess, dashboard.removeTeamMember);
 
 router.get("/me/reviews", ...requireSupplier, dashboard.getReviews);
 

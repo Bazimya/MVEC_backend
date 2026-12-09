@@ -7,7 +7,7 @@ require("dotenv").config({ path: require("path").resolve(__dirname, "../../.env"
 // counts as live, so a server deployed without NODE_ENV gets the strict
 // behaviour (signed webhooks, real gateways, no console SMS), not the relaxed one.
 const isTest = () => process.env.NODE_ENV === "test";
-const isLive = () => !["development", "test"].includes(process.env.NODE_ENV);
+const isLive = (env = process.env) => !["development", "test"].includes(env.NODE_ENV);
 
 const EXAMPLE_SECRET = /your_|change_me|secret_key_here|example/i;
 const isLocalUrl = (url) => /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:|\/|$)/i.test(url || "");
@@ -51,6 +51,9 @@ function startupReport(env = process.env) {
     } else errors.push(message);
   }
 
+  if (env.LOGIN_LOCKOUT !== undefined && !lockoutFlagOn(env)) {
+    warnings.push("LOGIN_LOCKOUT is set to off but ignored on a live server: the sign-in lockout always applies. Remove it");
+  }
   if (env.ALLOW_UNSIGNED_WEBHOOKS === "true") {
     warnings.push("ALLOW_UNSIGNED_WEBHOOKS is set but ignored on a live server: remove it");
   }
@@ -97,4 +100,16 @@ function testPayments(env = process.env) {
 /** May a gateway without keys simulate payments here? Development always; live only with TEST_PAYMENTS. */
 const simulatedPaymentsAllowed = () => !isLive() || testPayments();
 
-module.exports = { isLive, isTest, weakJwtSecret, startupReport, showRiderCodes, testPayments, simulatedPaymentsAllowed };
+const lockoutFlagOn = (env) => ["on", "true", "1"].includes(String(env.LOGIN_LOCKOUT ?? "").trim().toLowerCase());
+
+/**
+ * The sign-in lockout (too many wrong passwords from one connection = wait 15 minutes).
+ * A live server always has it, whatever LOGIN_LOCKOUT says, so a missing or
+ * mistyped setting can never switch it off there. A development server skips it
+ * so testers can retry at once; LOGIN_LOCKOUT=on turns it back on to test it.
+ */
+function loginLockoutEnabled(env = process.env) {
+  return isLive(env) || lockoutFlagOn(env);
+}
+
+module.exports = { isLive, isTest, weakJwtSecret, startupReport, showRiderCodes, testPayments, simulatedPaymentsAllowed, loginLockoutEnabled };

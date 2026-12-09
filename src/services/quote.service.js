@@ -1,6 +1,6 @@
 // Quote requests: a vendor needs goods that are not (or not enough) in any
 // supplier's catalog. They post what they need; verified suppliers send a
-// quote; the vendor accepts one and it becomes a normal wholesale order that
+// quote; the vendor accepts it and it becomes a normal wholesale order that
 // they pay into escrow. Everyone is notified at each step.
 //
 //   QuoteRequest OPEN → AWARDED (a quote accepted) | CANCELLED (by the vendor) | EXPIRED (needed-by date passed)
@@ -54,14 +54,14 @@ class QuoteService {
       deliverTo: String(deliverTo || "").trim().slice(0, 200), note: String(note || "").trim().slice(0, 2000),
     });
     // Tell verified suppliers in that category (or every verified supplier if none match).
-    const pattern = new RegExp(`^${cat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+    const pattern = new RegExp(`^${cat.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}$`, "i");
     let suppliers = await Supplier.find({ status: "ACTIVE", verificationStatus: "VERIFIED", category: pattern }).select("user").limit(100).lean();
     if (!suppliers.length) suppliers = await Supplier.find({ status: "ACTIVE", verificationStatus: "VERIFIED" }).select("user").limit(100).lean();
     const items = request.lines.map((l) => `${l.units} ${l.unit} ${l.product}`).join(", ");
-    for (const s of suppliers) {
-      if (idOf(s.user) === idOf(vendorId)) continue;
-      notify(s.user, { type: "ORDER", title: `New quote request: ${cat}`, message: `${items.slice(0, 160)} · needed by ${needed.toLocaleDateString("en-GB")}`, link: "/supplier/quotes" });
-    }
+    await Promise.all(suppliers.map((s) => {
+      if (idOf(s.user) === idOf(vendorId)) return null;
+      return notify(s.user, { type: "ORDER", title: `New quote request: ${cat}`, message: `${items.slice(0, 160)} · needed by ${needed.toLocaleDateString("en-GB")}`, link: "/supplier/quotes" });
+    }));
     return { request, suppliersNotified: suppliers.length };
   }
 
@@ -144,7 +144,6 @@ class QuoteService {
     const request = await QuoteRequest.findById(requestId);
     if (!request || !isOpen(request)) throw httpError(409, "This request is no longer open.");
     if (idOf(request.vendor) === idOf(supplierUserId)) throw httpError(400, "You cannot quote on your own request.");
-    // The supplier prices each requested item; names and quantities come from the request.
     if (!Array.isArray(lines) || lines.length !== request.lines.length) throw httpError(400, "Price every item in the request.");
     const priced = cleanLines(request.lines.map((l, i) => ({ ...l, unitPrice: lines[i]?.unitPrice })), { priced: true });
     const days = Math.round(Number(deliveryDays));
@@ -165,7 +164,7 @@ class QuoteService {
   async withdrawQuote(supplierUserId, quoteId) {
     const quote = await Quote.findOne({ _id: quoteId, supplier: supplierUserId });
     if (!quote) throw httpError(404, "Quote not found.");
-    if (quote.status !== "SUBMITTED") throw httpError(409, "Only quotes waiting for the vendor can be withdrawn.");
+    if (quote.status !== "SUBMITTED") throw httpError(404, "Only quotes waiting for the vendor can be withdrawn.");
     quote.status = "WITHDRAWN";
     await quote.save();
     return quote;
