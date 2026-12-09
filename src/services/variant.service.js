@@ -66,6 +66,56 @@ const cleanOptions = (raw) => {
   return out;
 };
 
+// Variation names people type that mean a template attribute.
+const ALIASES = { colour: "color", couleur: "color", size: "size" };
+
+/** The category's variation attributes, or null when its template has none (any option names then). */
+async function variationFields(product) {
+  if (!product.category) return null;
+  const t = await require("./template.service").resolve(idOf(product.category)).catch(() => null);
+  const fields = (t?.fields || []).filter((f) => f.variation);
+  return fields.length ? fields : null;
+}
+
+const fieldFor = (fields, key) => {
+  const k = ALIASES[key.toLowerCase()] || key.toLowerCase();
+  return fields.find((f) => f.slug === k || f.name.toLowerCase() === k || f.slug.split("-").pop() === k || f.name.toLowerCase().split(" ").pop() === `${k}s`);
+};
+
+/** Checks a variant's options against the variation attributes and makes the values canonical. */
+function checkOptions(fields, options, label) {
+  if (!fields) return options;
+  const out = {};
+  for (const [key, value] of Object.entries(options)) {
+    const field = fieldFor(fields, key);
+    if (!field) throw httpError(400, `${label}: "${key}" can't vary for this category. Use ${fields.map((f) => f.name).join(", ")}.`);
+    try {
+      const single = { ...field, inputType: field.inputType === "MULTI_SELECT" ? "SELECT" : field.inputType };
+      const v = require("./productSpec.service").coerce(single, value);
+      out[key] = require("./productSpec.service").display(single, v);
+    } catch (e) {
+      throw httpError(400, `${label}: ${field.name} ${e.message}.`);
+    }
+  }
+  return out;
+}
+
+/** SKUs must be unique within the product and across the seller's other products and variants. */
+async function checkSkus(product, rows) {
+  const skus = rows.map((r) => String(r.sku || "").trim()).filter(Boolean);
+  const seen = new Set();
+  for (const sku of skus) {
+    if (seen.has(sku.toLowerCase())) throw httpError(400, `SKU ${sku} is used twice. Each variant needs its own SKU.`);
+    seen.add(sku.toLowerCase());
+  }
+  if (!skus.length) return;
+  const others = await Product.find({ vendor: idOf(product.vendor), _id: { $ne: idOf(product) } }).select("_id sku").lean();
+  const clashProduct = others.find((p) => p.sku && seen.has(String(p.sku).toLowerCase()));
+  if (clashProduct) throw httpError(409, `SKU ${clashProduct.sku} already belongs to another of your products.`);
+  const clash = others.length ? await ProductVariant.findOne({ product: { $in: others.map(idOf) }, sku: { $in: skus } }).select("sku").lean() : null;
+  if (clash) throw httpError(409, `SKU ${clash.sku} already belongs to a variant of another of your products.`);
+}
+
 /**
  * Replaces a product's variants with `rows` ([{ id?, options, price?, stockQuantity, sku?, image? }]).
  * Rows with an id update that variant; others are new; missing ones are removed.
@@ -76,13 +126,15 @@ async function setVariants(productId, rows = []) {
   if (rows.length > MAX_VARIANTS) throw httpError(400, `A product can have at most ${MAX_VARIANTS} variants.`);
   const product = await Product.findById(productId);
   if (!product) throw httpError(404, "Product not found.");
+  const allowed = await variationFields(product);
+  await checkSkus(product, rows);
   const existing = await ProductVariant.find({ product: idOf(product) });
   const byId = new Map(existing.map((v) => [idOf(v), v]));
   const seen = new Set();
   const labels = new Set();
   const kept = [];
   for (const [position, row] of rows.entries()) {
-    const options = cleanOptions(row.options);
+    const options = checkOptions(allowed, cleanOptions(row.options), `Variant ${position + 1}`);
     const label = Object.values(options).join(" / ") || String(row.label || "").trim().slice(0, 120);
     if (!label) throw httpError(400, `Variant ${position + 1}: choose its size, colour or other option.`);
     if (labels.has(label.toLowerCase())) throw httpError(400, `"${label}" is listed twice. Each variant must be different.`);
@@ -122,4 +174,4 @@ async function giveBack(variantId, quantity) {
   await ProductVariant.updateOne({ _id: variantId }, { $inc: { stockQuantity: quantity } });
 }
 
-module.exports = { parseKey, keyOf, byProduct, priceOf, publicView, attach, setVariants, take, giveBack };
+module.exports = { variationFields, checkOptions, parseKey, keyOf, byProduct, priceOf, publicView, attach, setVariants, take, giveBack };

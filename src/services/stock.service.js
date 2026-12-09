@@ -63,10 +63,12 @@ const syncWholesaleStatus = async (productOrId) => {
 // in MySQL); falls back to General/Other, then to any category.
 async function categoryFor(names) {
   for (const name of [...names.filter(Boolean), "General", "Other"]) {
-    const found = await Category.findOne({ name: String(name).trim() }).select("_id");
-    if (found) return found._id;
+    // A live category first; a merged one leads to the category that replaced it.
+    const found = (await Category.findOne({ name: String(name).trim(), active: true }).select("_id"))
+      || (await Category.findOne({ name: String(name).trim(), mergedIntoId: { $ne: null } }).select("mergedIntoId"));
+    if (found) return found.mergedIntoId || found._id;
   }
-  const any = await Category.findOne({}).sort({ createdAt: 1 }).select("_id");
+  const any = await Category.findOne({ active: true }).sort({ createdAt: 1 }).select("_id");
   return any?._id || null;
 }
 

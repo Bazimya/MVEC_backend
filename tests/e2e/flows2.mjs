@@ -50,8 +50,11 @@ export async function runMoreFlows(base, { adminEmail, adminPassword }) {
   rec("public vendors", await BUY.call("GET", "/vendors"), (d) => ({ n: (d?.vendors || d?.data || []).length }));
   rec("set second store primary", await V.call("PATCH", `/stores/mine/${st2.data?.store?._id}/primary`), (d) => ({ isPrimary: d?.store?.isPrimary }));
   rec("delete old primary blocked? (now non-primary, allowed)", await V.call("DELETE", `/stores/mine/${st.data?.store?._id}`), msg);
-  const cat = await V.call("POST", "/categories", { name: "Lighting" });
-  const catId = cat.data?.category?.id;
+  // Sellers ask for a category; Ikiguzi approves it.
+  const asked = rec("vendor asks for a category", await V.call("POST", "/categories", { name: "Lighting" }), (d) => ({ requested: d?.requested, status: d?.request?.status }));
+  expect("vendor asks for a category", asked.status === 202, `status ${asked.status}`);
+  const approved = rec("admin approves the category", await ADM.call("POST", `/category-requests/${asked.data?.request?.id}/review`, { action: "APPROVE" }), (d) => ({ status: d?.request?.status, name: d?.category?.name }));
+  const catId = approved.data?.category?.id || approved.data?.category?._id;
   const mk = async (name, price, stock) => (await V.call("POST", "/products", { name, description: "d", price, stockQuantity: stock, categoryId: catId, mainImage: "http://x/y.jpg", status: "ACTIVE" })).data?.product;
   const lamp = await mk("Desk Lamp", 20000, 10);
   const bulb = await mk("LED Bulb", 2000, 50);

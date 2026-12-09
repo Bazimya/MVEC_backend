@@ -10,6 +10,14 @@ module.exports = (sequelize) => {
     imageUrl: { type: DataTypes.STRING(500), allowNull: true },
     sortOrder: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
     active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+    // Library categories seeded with the platform (dynamic categories, 2026-12).
+    isSystem: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+    metaTitle: { type: DataTypes.STRING(160), allowNull: true },
+    metaDescription: { type: DataTypes.STRING(320), allowNull: true },
+    // Bumped whenever this category's resolved template changes.
+    templateVersion: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
+    // A merged or legacy category points at the category that replaced it.
+    mergedIntoId: foreignKey(true),
   }, { tableName: "categories", timestamps: true });
 
   Category.associate = (m) => {

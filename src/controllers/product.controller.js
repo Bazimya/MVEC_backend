@@ -5,6 +5,8 @@ const orm = require("../database/orm");
 const { resolveOwnedStore } = require("../utils/vendorStore.util");
 const listingApproval = require("../services/listingApproval.service");
 const variants = require("../services/variant.service");
+const templates = require("../services/template.service");
+const specService = require("../services/productSpec.service");
 const ratings = require("../services/rating.service");
 const badges = require("../services/badge.service");
 
@@ -103,10 +105,50 @@ const normalizeProductPayload = (body = {}, req = null) => {
   }
   if (Object.keys(attributes).length) normalized.attributes = attributes;
 
-  for (const key of ["categoryId", "storeId", "mainImage", "gallery", "color", "size", "material", "weight", "capacity", "model"]) {
+  // Specifications go through applySpecs; the review flag and version are the server's.
+  for (const key of ["categoryId", "storeId", "mainImage", "gallery", "color", "size", "material", "weight", "capacity", "model", "specs", "specsReview", "templateVersion"]) {
     delete normalized[key];
   }
   return normalized;
+};
+
+/** Refuses a category a product can't be put in: missing, switched off or merged away. */
+const checkCategory = async (categoryId) => {
+  if (!orm.Types.ObjectId.isValid(categoryId)) return "Select a valid category from the category list.";
+  const category = await Category.findById(categoryId).select("name active mergedIntoId").lean();
+  if (!category) return "The selected category no longer exists. Refresh the category list and try again.";
+  if (!category.active) {
+    const next = category.mergedIntoId ? await Category.findById(category.mergedIntoId).select("name").lean() : null;
+    return next ? `${category.name} is now part of ${next.name}. Choose ${next.name}.` : `${category.name} is switched off. Choose another category.`;
+  }
+  return null;
+};
+
+/**
+ * Specifications from the category's template (services/productSpec.service).
+ *   - `specs` sent: checked in full, required fields included (400 otherwise).
+ *   - Not sent (older apps), on a new product or a category change: values
+ *     that fit are kept or taken from the old fixed attributes, and the
+ *     product is flagged specsReview when required ones are missing.
+ *   - Otherwise nothing changes.
+ * Returns the template to index with after saving, or null.
+ */
+const applySpecs = async (product, body, { isNew = false, categoryChanged = false } = {}) => {
+  const template = await templates.resolve(product.category);
+  if (body.specs !== undefined) {
+    product.specs = specService.assertValid(template.fields, body.specs, { requireAll: true });
+    product.specsReview = false;
+  } else if (isNew || categoryChanged) {
+    const kept = isNew ? {} : specService.keepCompatible(template.fields, product.specs);
+    const merged = { ...specService.fromLegacy(template.fields, { brand: product.brand, attributes: product.attributes?.toObject?.() || product.attributes }), ...kept };
+    const { specs, errors } = specService.validate(template.fields, merged, { requireAll: true });
+    product.specs = specs;
+    product.specsReview = errors.length > 0;
+  } else {
+    return null;
+  }
+  product.templateVersion = template.version;
+  return template;
 };
 
 const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -198,12 +240,8 @@ exports.createProduct = async (req, res) => {
       }
     }
     const payload = normalizeProductPayload(req.body, req);
-    if (!orm.Types.ObjectId.isValid(payload.category)) {
-      return res.status(400).json({ message: "Select a valid category from the category list." });
-    }
-    if (!(await Category.exists({ _id: payload.category }))) {
-      return res.status(400).json({ message: "The selected category no longer exists. Refresh the category list and try again." });
-    }
+    const categoryError = await checkCategory(payload.category);
+    if (categoryError) return res.status(400).json({ message: categoryError });
     const storeCheck = await checkProductStore(vendorId, payload.store);
     if (storeCheck.error) return res.status(400).json({ message: storeCheck.error });
     const dealError = checkDeal(payload);
@@ -217,8 +255,10 @@ exports.createProduct = async (req, res) => {
       store: storeCheck.store ?? null,
       vendor: vendorId,
     });
+    const template = await applySpecs(product, req.body, { isNew: true });
 
     await product.save();
+    if (template) await specService.writeIndex(product._id, template.fields, product.specs);
     const waiting = product.status === listingApproval.PENDING;
     return res.status(201).json({ message: waiting ? `Product saved. ${WAITING_NOTE}` : "Product created successfully", product: plain(product), waitingForApproval: waiting });
   } catch (error) {
@@ -228,7 +268,7 @@ exports.createProduct = async (req, res) => {
         message: `A product with this ${field} already exists. Please choose a different ${field}.`,
       });
     }
-    return res.status(400).json({ message: error.message });
+    return res.status(error.statusCode || 400).json({ message: error.message, ...(error.errors ? { errors: error.errors } : {}) });
   }
 };
 
@@ -273,13 +313,12 @@ exports.updateProduct = async (req, res) => {
 
     // 2. Prepare payload copy
     const updates = normalizeProductPayload(req.body, req);
-    if (updates.category !== undefined) {
-      if (!orm.Types.ObjectId.isValid(updates.category)) {
-        return res.status(400).json({ message: "Select a valid category from the category list." });
-      }
-      if (!(await Category.exists({ _id: updates.category }))) {
-        return res.status(400).json({ message: "The selected category no longer exists. Refresh the category list and try again." });
-      }
+    const categoryChanged = updates.category !== undefined && String(updates.category) !== String(product.category?._id || product.category);
+    if (categoryChanged) {
+      const categoryError = await checkCategory(updates.category);
+      if (categoryError) return res.status(400).json({ message: categoryError });
+    } else {
+      delete updates.category;
     }
 
     if (updates.store !== undefined) {
@@ -326,13 +365,15 @@ exports.updateProduct = async (req, res) => {
     }
     // 3. Apply updates and save
     Object.assign(product, updates);
+    const template = await applySpecs(product, req.body, { categoryChanged });
     await product.save();
+    if (template) await specService.writeIndex(product._id, template.fields, product.specs);
 
     return res
       .status(200)
       .json({ message: product.status === listingApproval.PENDING ? `Product saved. ${WAITING_NOTE}` : "Product updated successfully", product: plain(product), waitingForApproval: product.status === listingApproval.PENDING });
   } catch (error) {
-    return res.status(400).json({ message: error.message });
+    return res.status(error.statusCode || 400).json({ message: error.message, ...(error.errors ? { errors: error.errors } : {}) });
   }
 };
 
