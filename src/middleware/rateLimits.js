@@ -19,6 +19,28 @@ const make = (windowMinutes, limit, message, { applies = () => true, ...options 
     ...options,
   });
 
+const REGISTER_MESSAGE = "Too many accounts created from this connection. Try again later.";
+// ONE allowance for sign-ups from a public IP address, shared by EVERY account type (buyer,
+// vendor, supplier, affiliate, rider): 150 an hour, a hard maximum. A company, a school or a
+// mobile network sits behind one address, so the number is generous; it exists to stop scripts,
+// not people. It is a single limiter instance used by both sign-up routes, so the types can
+// never add up to more than 150. In memory, per client IP: a backend restart resets it.
+const REGISTER_PER_HOUR = 150;
+const registerNetwork = make(60, REGISTER_PER_HOUR, REGISTER_MESSAGE);
+// Requests with a missing or invalid role create no account (the controller refuses them), so
+// they have a small allowance of their own and can't use up the 150 real sign-ups.
+const registerFallback = make(60, 30, REGISTER_MESSAGE);
+
+// POST /api/auth/register: valid account types share registerNetwork (a staff invitation
+// always makes a buyer); everything else lands in registerFallback. Every request is in
+// exactly one limiter, so none skips the limit.
+const SELF_SERVICE_ROLES = new Set(["buyer", "affiliate", "vendor", "supplier"]);
+function registerByRole(req, res, next) {
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const role = body.staffInviteToken ? "buyer" : body.role;
+  return (typeof role === "string" && SELF_SERVICE_ROLES.has(role) ? registerNetwork : registerFallback)(req, res, next);
+}
+
 module.exports = {
   // Wrong passwords: 10 tries per 15 minutes. Always on for a live server; a
   // development server skips it so testers can retry at once (LOGIN_LOCKOUT=on
@@ -28,8 +50,10 @@ module.exports = {
   // Google sign-in can create an account (a first-time Google user), so every call counts,
   // successful or not. Same lockout switch as the password sign-in.
   googleLogin: make(15, 10, "Too many sign-in attempts. Wait 15 minutes and try again.", { applies: () => loginLockoutEnabled() }),
-  // Account creation: 5 per hour from one connection.
-  register: make(60, 5, "Too many accounts created from this connection. Try again later."),
+  // Account creation: 150 an hour per public IP address across all account types (see above).
+  registerNetwork,
+  registerFallback,
+  registerByRole,
   // Codes sent by SMS or email cost money and can be abused: 5 per 15 minutes.
   sendCode: make(15, 5, "Too many codes requested. Wait 15 minutes and try again."),
   // Code guessing: 10 per 15 minutes on top of the per-code attempt limit.
