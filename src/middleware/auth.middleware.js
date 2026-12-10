@@ -86,6 +86,46 @@ async function applyAdminAccess(req, res) {
 const Vendor = require("../models/Vendor");
 const Supplier = require("../models/Supplier");
 const SupplierTeamMember = require("../models/SupplierTeamMember");
+const SupplierTeamActivity = require("../models/SupplierTeamActivity");
+const supplierAccess = require("../services/supplierAccess.service");
+
+// For a supplier team login: refuse removed or suspended members on every
+// request (not only on writes), note when they were last active and log what
+// they change. Unlike vendor staff, req.user stays the staff member: supplier
+// controllers find the supplier through the membership, and each route checks
+// the member's access (middleware/supplierTeam.middleware.js).
+async function applySupplierStaffAccess(req, res) {
+  const member = await SupplierTeamMember.findOne({ user: req.user._id });
+  if (!member) {
+    // A removed team member must not fall back to being a supplier of their own.
+    if (req.user.isSupplierStaff) return res.status(403).json({ message: "You no longer have access to this supplier account." });
+    return undefined;
+  }
+  if (member.status !== "ACTIVE") {
+    return res.status(403).json({ message: "Your access to this supplier account is suspended. Contact the account owner.", code: "ACCOUNT_BLOCKED" });
+  }
+  req.supplierMember = member;
+
+  const now = Date.now();
+  if (!member.lastActiveAt || now - new Date(member.lastActiveAt).getTime() > ACTIVE_TOUCH_MS) {
+    SupplierTeamMember.updateOne({ _id: member._id }, { $set: { lastActiveAt: new Date(now) } }).catch(() => {});
+  }
+  const base = req.baseUrl || "";
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && base !== "/api/auth" && base !== "/api/notifications") {
+    const url = req.originalUrl;
+    const action = supplierAccess.describe(req.method, url);
+    if (action) {
+      res.on("finish", () => {
+        if (res.statusCode >= 400) return;
+        SupplierTeamActivity.create({
+          supplier: member.supplier, user: req.user._id, actorMember: member._id, member: member._id,
+          action, method: req.method, path: url.split("?")[0].slice(0, 300),
+        }).catch(() => {});
+      });
+    }
+  }
+  return undefined;
+}
 
 const issuedBeforePasswordChange = (decoded, user) =>
   Boolean(user?.lastPasswordChangeAt && decoded?.iat && decoded.iat * 1000 < new Date(user.lastPasswordChangeAt).getTime() - 1000);
@@ -109,7 +149,7 @@ exports.protect = async (req, res, next) => {
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
       // 3. Attach user data to request object (excluding password)
-      req.user = await User.findById(decoded.userId || decoded.id).select("-password +isVendorStaff");
+      req.user = await User.findById(decoded.userId || decoded.id).select("-password +isVendorStaff +isSupplierStaff");
 
       if (!req.user) {
         return res.status(401).json({ message: "User no longer exists" });
@@ -120,7 +160,9 @@ exports.protect = async (req, res, next) => {
       }
       // A blocked or suspended account loses access at once, not when its token expires.
       if (["BLOCK", "BLOCKED", "SUSPEND", "SUSPENDED"].includes(String(req.user.status || "ACTIVE").toUpperCase())) {
-        return res.status(403).json({ message: "Your account is blocked or suspended. Contact Ikiguzi support.", code: "ACCOUNT_BLOCKED" });
+        // Team members are suspended by their account owner, not by Ikiguzi.
+        const byOwner = req.user.isSupplierStaff && String(req.user.status).toUpperCase().startsWith("SUSPEND");
+        return res.status(403).json({ message: byOwner ? "Your access to this supplier account is suspended. Contact the account owner." : "Your account is blocked or suspended. Contact Ikiguzi support.", code: "ACCOUNT_BLOCKED" });
       }
       // Any other non-active status (e.g. a suspended staff account) is also refused.
       if (req.user.status && req.user.status !== "ACTIVE") {
@@ -135,6 +177,11 @@ exports.protect = async (req, res, next) => {
       // 4. Vendor staff act inside their employer's shop.
       if (req.user.role === "vendor") {
         const denied = await applyStaffAccess(req, res);
+        if (denied) return denied;
+      }
+      // 5. Supplier team members work inside their supplier's account.
+      if (req.user.role === "supplier") {
+        const denied = await applySupplierStaffAccess(req, res);
         if (denied) return denied;
       }
 

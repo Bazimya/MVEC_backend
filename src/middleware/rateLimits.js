@@ -5,27 +5,29 @@
 // budget: five sign-ups an hour for the whole site. Tests run with NODE_ENV=test
 // and skip the limits (RATE_LIMITS=on turns them back on for a test of the limits
 // themselves); RATE_LIMITS=off skips them for local end-to-end runs (never in production).
-const { isLive, isTest } = require("../config/env");
+const { isLive, isTest, loginLockoutEnabled } = require("../config/env");
 const rateLimit = require("express-rate-limit");
 
-const make = (windowMinutes, limit, message, options = {}) =>
+const make = (windowMinutes, limit, message, { applies = () => true, ...options } = {}) =>
   rateLimit({
     windowMs: windowMinutes * 60 * 1000,
     limit,
     standardHeaders: "draft-7",
     legacyHeaders: false,
-    skip: () => process.env.RATE_LIMITS !== "on" && (isTest() || (process.env.RATE_LIMITS === "off" && !isLive())),
+    skip: () => (process.env.RATE_LIMITS !== "on" && (isTest() || (process.env.RATE_LIMITS === "off" && !isLive()))) || !applies(),
     message: { message },
     ...options,
   });
 
 module.exports = {
-  // Wrong passwords: 10 tries per 15 minutes. A sign-in that works doesn't use up the
-  // budget, so people logging in correctly can never lock each other (or themselves) out.
-  login: make(15, 10, "Too many sign-in attempts. Wait 15 minutes and try again.", { skipSuccessfulRequests: true }),
+  // Wrong passwords: 10 tries per 15 minutes. Always on for a live server; a
+  // development server skips it so testers can retry at once (LOGIN_LOCKOUT=on
+  // turns it back on there). A sign-in that works doesn't use up the budget, so
+  // people logging in correctly can never lock each other (or themselves) out.
+  login: make(15, 10, "Too many sign-in attempts. Wait 15 minutes and try again.", { applies: () => loginLockoutEnabled(), skipSuccessfulRequests: true }),
   // Google sign-in can create an account (a first-time Google user), so every call counts,
-  // successful or not, exactly as the sign-in limit did before.
-  googleLogin: make(15, 10, "Too many sign-in attempts. Wait 15 minutes and try again."),
+  // successful or not. Same lockout switch as the password sign-in.
+  googleLogin: make(15, 10, "Too many sign-in attempts. Wait 15 minutes and try again.", { applies: () => loginLockoutEnabled() }),
   // Account creation: 5 per hour from one connection.
   register: make(60, 5, "Too many accounts created from this connection. Try again later."),
   // Codes sent by SMS or email cost money and can be abused: 5 per 15 minutes.

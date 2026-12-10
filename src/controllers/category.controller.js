@@ -1,16 +1,8 @@
-const orm = require("../database/orm");
 const jwt = require("jsonwebtoken");
 const Category = require("../models/Category");
 const Product = require("../models/Product");
 const User = require("../models/User");
 
-// Helper: turn a name into a slug
-const slugify = (str) =>
-  str
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/(^-|-$)/g, "");
 
 // ─── OPTIONAL REQUESTER RESOLUTION ─────────────────────────────────────────
 // GET /api/categories is a public route, but the dashboard still sends its
@@ -51,60 +43,8 @@ const attachProductCounts = async (categories, requester) => {
   }));
 };
 
-// ─── CREATE CATEGORY ──────────────────────────────────────────────────────
-// @route   POST /api/categories        (admin, or /api/vendor/categories if permitted)
-exports.createCategory = async (req, res) => {
-  try {
-    const { name, description, imageUrl, sortOrder, parentId } = req.body;
-
-    if (!name || !name.trim()) {
-      return res.status(400).json({ message: "Category name is required" });
-    }
-
-    // Validate parent exists if provided
-    let parent = null;
-    if (parentId) {
-      if (!orm.Types.ObjectId.isValid(parentId)) {
-        return res.status(400).json({ message: "Invalid parentId" });
-      }
-      parent = await Category.findById(parentId);
-      if (!parent) {
-        return res.status(404).json({ message: "Parent category not found" });
-      }
-    }
-
-    // Subcategory slugs are prefixed with the parent so "Accessories" can
-    // exist under both Phones and Fashion.
-    const slug = parent ? `${parent.slug}-${slugify(name)}` : slugify(name);
-
-    const existing = await Category.findOne({ slug });
-    if (existing && !existing.active) {
-      return res.status(409).json({ message: `"${existing.name}" was disabled by Ikiguzi and can't be used. Choose another category.` });
-    }
-    if (existing) {
-      // Return the existing category so the form can auto-select it rather than error
-      return res.status(200).json({
-        alreadyExisted: true,
-        message: `Category "${existing.name}" already exists and has been selected.`,
-        category: { id: existing._id, _id: existing._id, name: existing.name, slug: existing.slug, parentId: existing.parentId },
-      });
-    }
-
-    const category = await Category.create({
-      name: name.trim(),
-      slug,
-      description,
-      imageUrl,
-      sortOrder: sortOrder || 0,
-      parentId: parentId || null,
-    });
-
-    return res.status(201).json({ message: "Category created", category });
-  } catch (error) {
-    console.error("Error creating category:", error);
-    return res.status(500).json({ message: "Internal server error" });
-  }
-};
+// Creating, editing, moving and merging categories: services/category.service.js
+// (routes/category.routes.js). Sellers ask for one: services/categoryRequest.service.js.
 
 // ─── GET ALL CATEGORIES (flat, optionally nested tree) ────────────────────
 // @route   GET /api/categories?tree=true&withCounts=true
@@ -130,6 +70,9 @@ exports.getCategories = async (req, res) => {
         }
       });
 
+      // totalCount: live products here and in every subcategory (for navigation).
+      const total = (n) => { n.totalCount = (n.productCount || 0) + n.children.reduce((sum, c) => sum + total(c), 0); return n.totalCount; };
+      tree.forEach(total);
       return res.status(200).json({ categories: tree });
     }
 
@@ -154,60 +97,6 @@ exports.getCategoryBySlug = async (req, res) => {
     return res.status(200).json({ category, subcategories });
   } catch (error) {
     console.error("Error fetching category:", error);
-    return res.status(500).json({ message: "Internal server error" });
-  }
-};
-
-// ─── UPDATE CATEGORY ────────────────────────────────────────────────────────
-// @route   PATCH /api/admin/categories/:id
-exports.updateCategory = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { name, description, imageUrl, sortOrder, active, parentId } = req.body;
-
-    const category = await Category.findById(id);
-    if (!category) {
-      return res.status(404).json({ message: "Category not found" });
-    }
-
-    // Prevent a category from becoming its own parent (or a self-reference loop)
-    if (parentId) {
-      if (parentId === id) {
-        return res.status(422).json({ message: "A category cannot be its own parent" });
-      }
-      if (!orm.Types.ObjectId.isValid(parentId)) {
-        return res.status(400).json({ message: "Invalid parentId" });
-      }
-      const parent = await Category.findById(parentId);
-      if (!parent) {
-        return res.status(404).json({ message: "Parent category not found" });
-      }
-      category.parentId = parentId;
-    } else if (parentId === null) {
-      category.parentId = null;
-    }
-
-    if (name && name.trim()) {
-      category.name = name.trim();
-      const parentDoc = category.parentId ? await Category.findById(category.parentId) : null;
-      category.slug = parentDoc ? `${parentDoc.slug}-${slugify(name)}` : slugify(name);
-
-      const existing = await Category.findOne({ slug: category.slug, _id: { $ne: id } });
-      if (existing) {
-        return res.status(409).json({ message: "A category with this name/slug already exists" });
-      }
-    }
-
-    if (description !== undefined) category.description = description;
-    if (imageUrl !== undefined) category.imageUrl = imageUrl;
-    if (sortOrder !== undefined) category.sortOrder = sortOrder;
-    if (active !== undefined) category.active = Boolean(active);
-
-    await category.save();
-
-    return res.status(200).json({ message: "Category updated", category });
-  } catch (error) {
-    console.error("Error updating category:", error);
     return res.status(500).json({ message: "Internal server error" });
   }
 };

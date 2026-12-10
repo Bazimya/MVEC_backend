@@ -200,6 +200,10 @@ const RULES = [
   ["GET", /^\/api\/reviews\/?$/, "products.view"],
   ["POST", /^\/api\/categories\/?$/, "categories.manage"],
   ["W", /^\/api\/categories\/[^/]+$/, "categories.manage"],
+  // Dynamic categories (admin tools): the tree, health check, reorder/revalidate, a category's
+  // template editor, its usage and merge. The shop-facing reads (/:id/template, /:id/filters) stay open.
+  ["*", /^\/api\/categories\/(admin\/[^/]+|[^/]+\/(template\/(fields|versions)|usage))$/, "categories.manage"],
+  ["W", /^\/api\/categories\/[^/]+\/(template|merge)$/, "categories.manage"],
 
   // Disputes and returns
   ["GET", /^\/api\/disputes\/mine$/, ALWAYS],

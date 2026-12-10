@@ -95,7 +95,8 @@ const LEGACY = {
   },
   Category: {
     Model: "Category",
-    fields: { name: F("string"), slug: F("string"), parentId: F("ref", "parentId", "Category"), description: F("string"), imageUrl: F("string"), sortOrder: F("number"), active: F("bool") },
+    fields: { name: F("string"), slug: F("string"), parentId: F("ref", "parentId", "Category"), description: F("string"), imageUrl: F("string"), sortOrder: F("number"), active: F("bool"),
+      isSystem: F("bool"), metaTitle: F("string"), metaDescription: F("string"), templateVersion: F("number"), mergedIntoId: F("ref", "mergedIntoId", "Category") },
   },
   Product: {
     Model: "Product",
@@ -109,6 +110,7 @@ const LEGACY = {
       "media.mainImage": F("string", "mainImage"), "media.gallery": { ...F("json", "gallery"), jsonDefault: [] },
       "media.thumbnails": { ...F("json", "thumbnails"), jsonDefault: [] }, "media.videos": { ...F("json", "videos"), jsonDefault: [] },
       ...Object.fromEntries(["color", "size", "material", "weight", "capacity", "model"].map((a) => [`attributes.${a}`, F("string", a)])),
+      specs: { ...F("json", "specs"), jsonDefault: {} }, templateVersion: F("number"), specsReview: F("bool"),
     },
   },
   StockMovement: {

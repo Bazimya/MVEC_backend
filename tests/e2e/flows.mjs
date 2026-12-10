@@ -65,10 +65,17 @@ export async function runFlows(base, { adminEmail, adminPassword }) {
   rec("list stores", await A.call("GET", "/stores/mine"), (d) => ({ n: d?.stores?.length, primary: d?.store?.storeName, names: d?.stores?.map((s) => s.storeName) }));
 
   // ── Categories ───────────────────────────────────────────────────────────
-  const phones = rec("create category", await A.call("POST", "/categories", { name: "Phones" }), (d) => ({ name: d?.category?.name, slug: d?.category?.slug }));
+  // Sellers ask for categories; Ikiguzi approves them (sellers never create public ones).
+  const askFor = async (step, body) => {
+    const asked = rec(`${step}: request`, await A.call("POST", "/categories", body), (d) => ({ requested: d?.requested, status: d?.request?.status }));
+    expect(`${step}: request`, asked.status === 202, `status ${asked.status}`);
+    return rec(`${step}: approved`, await ADM.call("POST", `/category-requests/${asked.data?.request?.id}/review`, { action: "APPROVE" }), (d) => ({ name: d?.category?.name, slug: d?.category?.slug }));
+  };
+  const phones = await askFor("create category", { name: "Phones" });
   const catId = phones.data?.category?.id || phones.data?.category?._id;
-  rec("create subcategory", await A.call("POST", "/categories", { name: "Accessories", parentId: catId }), (d) => ({ slug: d?.category?.slug }));
-  rec("duplicate category", await A.call("POST", "/categories", { name: "phones" }), (d) => ({ alreadyExisted: d?.alreadyExisted }));
+  await askFor("create subcategory", { name: "Accessories", parentId: catId });
+  const dup = rec("duplicate category refused", await A.call("POST", "/categories", { name: "phones" }), (d) => ({ message: d?.message, categoryId: d?.categoryId }));
+  expect("duplicate category refused", dup.status === 409, `status ${dup.status}`);
 
   // ── Products ─────────────────────────────────────────────────────────────
   const base0 = { description: "desc", categoryId: catId, mainImage: "http://x/y.jpg", status: "ACTIVE" };

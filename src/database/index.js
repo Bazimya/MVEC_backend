@@ -26,7 +26,7 @@ const models = {
 
 // Phase 3–4 tables are declared as specs (see spec/define.js).
 const { defineModel, associate } = require("./spec/define");
-const specs = [...require("./spec/commerce"), ...require("./spec/platform"), ...require("./spec/delivery")];
+const specs = [...require("./spec/commerce"), ...require("./spec/platform"), ...require("./spec/delivery"), ...require("./spec/catalog")];
 for (const spec of specs) {
   const Model = defineModel(sequelize, spec);
   models[spec.model] = Model;

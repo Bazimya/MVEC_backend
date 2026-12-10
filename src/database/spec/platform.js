@@ -516,6 +516,25 @@ module.exports = [
       role: en(["OPERATIONS", "WAREHOUSE", "FULFILMENT", "FINANCE", "VIEWER"], { default: "VIEWER", required: true }),
       status: en(["ACTIVE", "INVITED", "SUSPENDED"], { default: "ACTIVE", required: true }),
       note: str({ len: 500, default: "" }),
+      // Access keys (services/supplierAccess.service.js). Null: the role's preset.
+      permissions: json(null),
+      lastActiveAt: date(),
+    },
+  },
+  {
+    // What happens on a supplier's team: team changes (by the owner or a team
+    // manager) and every change a team member makes. Scoped by supplier.
+    model: "SupplierTeamActivity", table: "supplier_team_activities", collection: "supplierteamactivities",
+    indexes: [{ fields: ["supplierId", "createdAt"] }, { fields: ["memberId", "createdAt"] }],
+    fields: {
+      supplier: ref("suppliers", { required: true, onDelete: "CASCADE" }),
+      user: ref("users", { required: true, fk: false }),               // who acted (owner or staff)
+      actorMember: ref("supplier_team_members", { fk: false }),        // set when a staff member acted
+      member: ref("supplier_team_members", { fk: false }),             // the member it is about
+      action: str({ len: 150, required: true }),
+      detail: str({ len: 300, default: "" }),
+      method: str({ len: 10, default: "" }),
+      path: str({ len: 300, default: "" }),
     },
   },
   {

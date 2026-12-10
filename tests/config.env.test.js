@@ -1,6 +1,6 @@
 const { describe, it, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
-const { isLive, startupReport, testPayments, simulatedPaymentsAllowed } = require("../src/config/env");
+const { isLive, startupReport, testPayments, simulatedPaymentsAllowed, loginLockoutEnabled } = require("../src/config/env");
 
 const safe = {
   JWT_SECRET: "a".repeat(48),
@@ -70,6 +70,26 @@ describe("startup report", () => {
     const { errors, warnings } = startupReport({ ...safe, MOMO_BASE_URL: "", EMAIL_USER: "", ALLOW_UNSIGNED_WEBHOOKS: "true" });
     assert.deepEqual(errors, []);
     assert.equal(warnings.length, 3);
+  });
+});
+
+describe("sign-in lockout (LOGIN_LOCKOUT)", () => {
+  it("a live server always has it, whatever LOGIN_LOCKOUT says", () => {
+    for (const NODE_ENV of ["production", "staging", undefined, "", "Development", "dev"]) {
+      for (const LOGIN_LOCKOUT of [undefined, "", "off", "false", "0", "on"]) {
+        assert.equal(loginLockoutEnabled({ NODE_ENV, LOGIN_LOCKOUT }), true, `${NODE_ENV}/${LOGIN_LOCKOUT}`);
+      }
+    }
+  });
+
+  it("a development server skips it unless LOGIN_LOCKOUT=on", () => {
+    for (const v of [undefined, "", "off", "false", "no"]) assert.equal(loginLockoutEnabled({ NODE_ENV: "development", LOGIN_LOCKOUT: v }), false);
+    for (const v of ["on", "ON", "true", "1", " on "]) assert.equal(loginLockoutEnabled({ NODE_ENV: "development", LOGIN_LOCKOUT: v }), true);
+  });
+
+  it("a live server warns that LOGIN_LOCKOUT=off is ignored", () => {
+    assert.ok(startupReport({ ...safe, LOGIN_LOCKOUT: "off" }).warnings.some((w) => w.includes("LOGIN_LOCKOUT")));
+    assert.deepEqual(startupReport({ ...safe, LOGIN_LOCKOUT: "on" }).warnings, []);
   });
 });
 

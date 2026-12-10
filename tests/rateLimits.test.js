@@ -7,9 +7,12 @@ const { startupReport } = require("../src/config/env");
 // reaches Node from the same address, carrying the visitor in X-Forwarded-For.
 describe("Sign-in and sign-up limits behind a reverse proxy", () => {
   const limits = () => require("../src/middleware/rateLimits");
-  let before;
-  beforeAll(() => { before = process.env.RATE_LIMITS; process.env.RATE_LIMITS = "on"; });
-  afterAll(() => { if (before === undefined) delete process.env.RATE_LIMITS; else process.env.RATE_LIMITS = before; });
+  const saved = {};
+  const KEYS = ["RATE_LIMITS", "LOGIN_LOCKOUT"];
+  // RATE_LIMITS=on lets the limits run inside a test; LOGIN_LOCKOUT=on is the lockout switch a
+  // development/test server needs for the sign-in limiters (a live server always has it).
+  beforeAll(() => { for (const k of KEYS) saved[k] = process.env[k]; process.env.RATE_LIMITS = "on"; process.env.LOGIN_LOCKOUT = "on"; });
+  afterAll(() => { for (const k of KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } });
 
   // A fresh app (and fresh limiter memory) per scenario.
   async function withApp(trustProxy, fn) {

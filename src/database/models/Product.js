@@ -49,6 +49,12 @@ module.exports = (sequelize) => {
     weight: { type: DataTypes.STRING(80), allowNull: true },
     capacity: { type: DataTypes.STRING(80), allowNull: true },
     model: { type: DataTypes.STRING(120), allowNull: true },
+    // Specification values by attribute slug (services/productSpec.service.js),
+    // the category template version they were checked against, and whether an
+    // admin or the seller should look at them again.
+    specs: { type: DataTypes.JSON, allowNull: true },
+    templateVersion: { type: DataTypes.INTEGER, allowNull: true },
+    specsReview: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
   }, {
     tableName: "products",
     timestamps: true,
