@@ -51,6 +51,9 @@ function startupReport(env = process.env) {
     } else errors.push(message);
   }
 
+  if (!env.TRUST_PROXY) {
+    warnings.push("TRUST_PROXY is not set: behind Caddy or any proxy, every visitor looks like one connection, so the sign-up and sign-in limits are shared by everybody. Set TRUST_PROXY=1 when exactly one proxy (Caddy) sits in front of this server");
+  }
   if (env.LOGIN_LOCKOUT !== undefined && !lockoutFlagOn(env)) {
     warnings.push("LOGIN_LOCKOUT is set to off but ignored on a live server: the sign-in lockout always applies. Remove it");
   }

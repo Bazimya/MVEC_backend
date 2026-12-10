@@ -99,6 +99,13 @@ exports.adminUpdateUser = async (req, res) => {
       return res.status(404).json({ message: "User not found" });
     }
 
+    // Only a full Super Admin can change an administrator's account (a restricted
+    // team member who can edit users must not be able to take over an admin by
+    // changing their email). Admins are managed on the Admin team page.
+    if (user.role === "super_admin" && req.adminAccess && !req.adminAccess.full && String(user._id) !== actorId(req)) {
+      return res.status(403).json({ message: "Only a Super Admin can change an administrator's account.", code: "ADMIN_PERMISSION" });
+    }
+
     const { role, status, Fullname, email, phone, gender } = req.body;
 
     // Roles are never switched on an existing account (see ROLE RULES below).
@@ -532,3 +539,6 @@ exports.searchUsers = async (req, res) => {
     return res.status(500).json({ message: "Internal server error" });
   }
 };
+
+// Shared with the admin team controller so every admin account is created the same way.
+exports.teamHelpers = { readTeamInput, newAccountProblem, createTeamAccount, sendWelcome, createdMessage, confirmActor, mapUser, actorId };

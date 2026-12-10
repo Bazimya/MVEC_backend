@@ -3,6 +3,7 @@
 // trust scores, live platform settings and the audit log. Nothing here keeps
 // its own copy of the data; every number is read from the source tables.
 const { isLive } = require("../config/env");
+const adminAccess = require("../services/adminAccess.service");
 const User = require("../models/User");
 const Vendor = require("../models/Vendor");
 const Supplier = require("../models/Supplier");
@@ -41,7 +42,16 @@ const OPEN_DISPUTES = ["OPEN", "UNDER_REVIEW", "EVIDENCE_SUBMITTED"];
 // ─── Needs your attention ──────────────────────────────────────────────────
 // Everything waiting on an administrator, with where to handle it. Used by the
 // overview queue and the sidebar badges.
-exports.getAttention = async (_req, res) => {
+// Which permission a member needs to open the page behind each queue item.
+const ATTENTION_PERMISSION = {
+  vendors: "sellers.view", suppliers: "suppliers.view", disputes: "disputes.view",
+  manualRefunds: "transfers.view", failedTransfers: "transfers.view", affiliateWithdrawals: "transfers.view",
+  supplierPayouts: "payouts.view", wholesaleDisputes: "orders.view", riders: "riders.view", returns: "returns.view",
+  latePickups: "orders.view", noRider: "orders.view", staleShipments: "orders.view",
+  adBookings: "ads.view", ads: "ads.view", support: "support.view", abuse: "risk.view",
+};
+
+exports.getAttention = async (req, res) => {
   try {
     const supplierUsers = await Supplier.distinct("user");
     const [
@@ -68,7 +78,7 @@ exports.getAttention = async (_req, res) => {
       require("../models/Delivery").countDocuments({ status: "READY_FOR_PICKUP", rider: null, readyAt: { $lte: new Date(Date.now() - 30 * 60 * 1000) } }),
       require("../models/AdBooking").countDocuments({ status: "PAID" }),
     ]);
-    const items = [
+    const everything = [
       { key: "vendors", label: "Sellers waiting for verification", count: vendors, link: "/admin/vendors", urgent: true, hint: "They cannot show as verified until you review them." },
       { key: "suppliers", label: "Suppliers waiting for verification", count: suppliers, link: "/admin/suppliers", urgent: true },
       { key: "disputes", label: "Open disputes", count: disputes, link: "/admin/disputes", urgent: true, hint: "The seller's payment stays on hold until you decide." },
@@ -87,6 +97,8 @@ exports.getAttention = async (_req, res) => {
       { key: "abuse", label: "Abuse reports to investigate", count: abuse, link: "/admin/risk" },
       { key: "staleShipments", label: "Paid orders not shipped after 3 days", count: staleShipments, link: "/admin/deliveries", hint: "Remind the seller or cancel and refund." },
     ];
+    // A team member only sees (and is only counted) what their role can open.
+    const items = everything.filter((it) => adminAccess.allowed(ATTENTION_PERMISSION[it.key] || "OWNER_ONLY", req.adminAccess || { full: true }));
     // Sidebar badge per page = sum of the items that link there.
     const badges = {};
     for (const it of items) {

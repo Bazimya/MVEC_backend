@@ -563,6 +563,22 @@ module.exports = [
     },
   },
   {
+    // Restricts an administrator (a `super_admin` user). An admin with no row
+    // here, or with roleKey SUPER_ADMIN, has full access, so every admin that
+    // existed before this table keeps working. See services/adminAccess.service.js.
+    model: "AdminMember", table: "admin_members", collection: "adminmembers",
+    fields: {
+      user: ref("users", { required: true, unique: true, onDelete: "CASCADE" }),
+      roleKey: str({ len: 40, required: true, default: "CUSTOM" }),
+      roleName: str({ len: 80, default: "" }),
+      permissions: json([]),
+      status: en(["ACTIVE", "SUSPENDED"], { default: "ACTIVE", required: true }),
+      lastActiveAt: date(),
+      createdBy: ref("users", { fk: false }),
+      updatedBy: ref("users", { fk: false }),
+    },
+  },
+  {
     // A supplier's store (warehouse, depot, branch). Same idea as a vendor
     // store: one is primary, products without a store belong to it.
     model: "SupplierStore", table: "supplier_stores", collection: "supplierstores",

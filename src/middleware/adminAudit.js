@@ -42,6 +42,9 @@ const RULES = [
   ["PATCH", /^\/api\/admin\/riders\/([^/]+)$/, "Rider", (b) => `Rider ${String(b.status || "").toLowerCase()}`],
   ["POST", /^\/api\/admin\/deliveries\/([^/]+)\/release$/, "Delivery", () => "Parcel handed to another rider"],
   ["POST", /^\/api\/users\/admins$/, "User", (b) => `Admin added: ${b.fullName || b.email}`],
+  ["POST", /^\/api\/admin\/team$/, "Admin team", (b) => `Admin team member added: ${b.name || b.fullName || b.email}`],
+  ["PUT", /^\/api\/admin\/team\/([^/]+)$/, "Admin team", () => "Admin team member changed"],
+  ["POST", /^\/api\/admin\/team\/([^/]+)\/(status|access)$/, "Admin team", () => "Admin team member access changed"],
   ["POST", /^\/api\/users\/([^/]+)\/admin-access$/, "User", (b) => (b.active ? "Admin access restored" : "Admin access removed")],
   ["POST", /^\/api\/disputes\/([^/]+)\/decide$/, "Dispute", (b) => `Problem report decided: ${b.decision === "REFUND_BUYER" ? "buyer refunded" : b.decision === "RELEASE_TO_VENDOR" ? "seller paid" : `split (${b.buyerRefundAmount} RWF refunded, ${b.vendorReleaseAmount} RWF to seller)`}`],
   ["POST", /^\/api\/disputes\/([^/]+)\/arbitrate$/, "Dispute", (b) => `Dispute decided: ${lower(b.resolution || b.decision || b.outcome || "resolved")}`],
@@ -110,17 +113,21 @@ module.exports = function adminAudit(req, res, next) {
     const user = req.user;
     const path = (req.originalUrl || "").split("?")[0];
     if (!user || user.role !== "super_admin" || res.statusCode >= 400 || SKIP.some((re) => re.test(path))) return;
-    const { action, targetType, targetId } = describe(req.method, path, req.body);
+    const described = describe(req.method, path, req.body);
+    // A controller that knows more (who changed what) can say so in res.locals.
+    const action = res.locals?.auditAction || described.action;
+    const targetType = res.locals?.auditTargetType || described.targetType;
+    const targetId = res.locals?.auditTarget || described.targetId;
     AuditLog.create({
       actor: user._id || user.id,
       actorName: user.Fullname || user.email || "",
-      action: action.slice(0, 200),
+      action: String(action).slice(0, 200),
       method: req.method,
       path: path.slice(0, 300),
       targetType,
       targetId: String(targetId).slice(0, 60),
       statusCode: res.statusCode,
-      detail: cleanBody(req.body),
+      detail: res.locals?.auditDetail || cleanBody(req.body),
       ip: String(req.ip || "").slice(0, 60),
     }).catch((err) => console.error("Audit log failed:", err.message));
   });
