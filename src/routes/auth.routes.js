@@ -7,7 +7,7 @@ const wishlist = require("../controllers/wishlist.controller");
 const limits = require("../middleware/rateLimits");
 
 // Route for user registration
-router.post("/register", limits.register, auth.registerUser);
+router.post("/register", limits.registerByRole, auth.registerUser);
 router.post("/login", limits.login, auth.loginUser);
 // Counts every call (a first-time Google user gets a new account), unlike password sign-in.
 router.post("/google-login", limits.googleLogin, auth.googleLogin);

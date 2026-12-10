@@ -5,7 +5,7 @@ const { protect, authorize } = require("../middleware/auth.middleware");
 
 const router = express.Router();
 
-router.post("/register", limits.register, rider.register);
+router.post("/register", limits.registerNetwork, rider.register);
 
 router.use(protect, authorize("delivery"));
 router.get("/me", rider.me);
